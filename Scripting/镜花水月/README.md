@@ -22,10 +22,26 @@
 | `shared.tsx` | **全部业务代码**（`HomeView`/`FavoritesView`/`SettingsView`/`App`、接口、选档与编码嗅探、下载…）。**无顶层副作用**，两个入口共用 |
 | `index.tsx` | 独立运行入口：`Navigation.present(<App/>)` → 关闭后 `Script.exit()` |
 | `home_screen_default_ui.tsx` | App 首页 Home Tab 入口：**直接渲染作品页**（收藏 / 设置 在作品页顶栏） |
+| `emoji.ts` | 评论表情映射（214 个 `[名字]` → 图片 URL，离线，无需 cookie） |
+| `abogus.ts` | Web 端 `a_bogus` 签名（主评论 / 详情等 web 接口用） |
+| `pysign/` | App 协议签名包（作品列表等，`Python.run` 调用） |
 
 ⚠️ `index.tsx` 顶层有 `Navigation.present` + `Script.exit` 副作用——**任何文件都不要 `import ... from "./index"`**（会直接弹窗并退出实例；首页会变成「无法渲染此视图」）。要从首页入口取组件，就 `import ... from "./shared"`。
 
 ## 版本更新
+
+### 3.13.11（2026-11-29）
+
+- **修复**：楼中楼一直显示「暂无回复」。真因：App 端 reply 会**校验设备号是否与登录会话配套**，而 `deviceIds()` 在 Storage 没记录时会随机生成 iid/device_id → 被服务端判 `status_code=-99999`（96 字节空包），界面就当成「没有回复」。
+- **优化**：楼中楼改用与 Cookie 配套的固定设备号（`iid=7683339722235938341` / `device_id=1923489864614387`，即 `pysign` 里 `Device(...)` 在用的同一台设备）；可用 Storage 键 `douyin_app_iid` / `douyin_app_device_id` 覆盖，便于换号时重新配对。
+
+实测对照（同一 Cookie / 同一条 `reply_comment_total=10` 的评论）：
+
+| iid / device_id | 结果 |
+|---|---|
+| `7683339722235938341` / `1923489864614387` | **200 / 31,262B / 9 条 / status_code=0** |
+| 随机 16 位 / 19 位 | 200 / **96B / 0 条 / status_code=-99999** |
+| 两者都空 | 200 / 96B / 0 条 / -99999 |
 
 ### 3.13.10（2026-11-29，全量审查）
 

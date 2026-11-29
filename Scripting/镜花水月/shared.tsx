@@ -18,6 +18,7 @@ const KEY_COOKIE = "douyin_cookie"
 const KEY_UIFID = "douyin_uifid"
 const KEY_DEVICE_ID = "douyin_device_id"
 const KEY_INSTALL_ID = "douyin_install_id"
+const KEY_DEVICE_EXTRA = "douyin_device_extra"
 const KEY_SEEN_VERSION = "seen_version"
 const SCRIPT_VERSION = "3.13.10"
 
@@ -59,8 +60,49 @@ const APP_UA = "Aweme/404017 CFNetwork/3896.100.1.2.1 Darwin/27.0.0"
 const MOBILE_HOSTS = ["api5-normal-c-lq.amemv.com", "api.amemv.com"]
 const MOBILE_VERSION_CODE = "40.4.0"
 const MOBILE_UPDATE_VERSION_CODE = "40409917"
-const DEFAULT_DEVICE_ID = "1923489864614387"
-const DEFAULT_INSTALL_ID = "7683339722235938341"
+/** 随机数字串（首位非 0）——设备号不写死：首次运行生成并持久化，每台设备各不相同 */
+function randomDigits(n: number): string {
+  let s = String(1 + Math.floor(Math.random() * 9))
+  for (let i = 1; i < n; i++) s += String(Math.floor(Math.random() * 10))
+  return s
+}
+function randomHex(n: number): string {
+  const c = "0123456789abcdef"
+  let s = ""
+  for (let i = 0; i < n; i++) s += c[Math.floor(Math.random() * 16)]
+  return s
+}
+function randomUuid(): string {
+  return randomHex(8) + "-" + randomHex(4) + "-4" + randomHex(3) + "-a" + randomHex(3) + "-" + randomHex(12)
+}
+
+type DeviceIds = { deviceId: string; iid: string; openudid: string; cdid: string; clientudid: string }
+let deviceIdsCache: DeviceIds | null = null
+
+/** 设备参数：优先 Storage，缺就随机生成并回写（不硬编码，避免全员共用同一设备号被关联） */
+function deviceIds(): DeviceIds {
+  if (deviceIdsCache) return deviceIdsCache
+  let deviceId = ""
+  let iid = ""
+  let extra: any = null
+  try {
+    deviceId = (Storage.get<string>(KEY_DEVICE_ID) || "").trim()
+    iid = (Storage.get<string>(KEY_INSTALL_ID) || "").trim()
+    extra = JSON.parse(Storage.get<string>(KEY_DEVICE_EXTRA) || "null")
+  } catch { }
+  if (!deviceId) deviceId = randomDigits(19)
+  if (!iid) iid = randomDigits(16)
+  if (!extra || !extra.openudid || !extra.cdid || !extra.clientudid) {
+    extra = { openudid: randomHex(32), cdid: randomUuid(), clientudid: randomHex(32) }
+  }
+  try {
+    Storage.set(KEY_DEVICE_ID, deviceId)
+    Storage.set(KEY_INSTALL_ID, iid)
+    Storage.set(KEY_DEVICE_EXTRA, JSON.stringify(extra))
+  } catch { }
+  deviceIdsCache = { deviceId, iid, openudid: extra.openudid, cdid: extra.cdid, clientudid: extra.clientudid }
+  return deviceIdsCache
+}
 
 // ─── 工具函数 ───
 function sleep(ms: number): Promise<void> { return new Promise((r) => setTimeout(r, ms)) }
@@ -624,14 +666,13 @@ function extractAwemeFromRouterData(routerData: any): any {
 /** 用网页端签名请求作品详情，返回 aweme_detail（失败返回 null） */
 // ─── 移动端免签通道 helper ───
 function mobileCommonParams(): Record<string, string> {
-  const deviceId = (Storage.get<string>(KEY_DEVICE_ID) || "").trim() || DEFAULT_DEVICE_ID
-  const installId = (Storage.get<string>(KEY_INSTALL_ID) || "").trim() || DEFAULT_INSTALL_ID
+  const d = deviceIds()
   return {
     device_platform: "iphone", aid: "1128", channel: "App Store", app_name: "aweme",
     version_code: MOBILE_VERSION_CODE, version_name: MOBILE_VERSION_CODE,
     device_type: "iPhone17,3", os_version: "27.0.1",
     update_version_code: MOBILE_UPDATE_VERSION_CODE,
-    iid: installId, device_id: deviceId,
+    iid: d.iid, device_id: d.deviceId,
   }
 }
 
@@ -3093,14 +3134,15 @@ async function fetchUserPostsViaSigner(secUid: string, cursor: number = 0, batch
   L.push("from sign.device import Device")
   // 固定设备画像：make_seed_device() 的 device_type / os_version / app_version / openudid 等
   // 每次调用都是 random.choice → 同一个 Cookie 下每页签名都像“换了台手机”，容易被风控盯上。
-  L.push("dev = Device('1923489864614387', '7683339722235938341',")
+  const dev = deviceIds()
+  L.push("dev = Device(" + JSON.stringify(dev.deviceId) + ", " + JSON.stringify(dev.iid) + ",")
   L.push("  device_type='iPhone17,3', os=14, os_version='27.0.1', app_version='40.4.0', channel='App Store',")
-  L.push("  openudid='0f1e2d3c4b5a69788796a5b4c3d2e1f0', cdid='A1B2C3D4-E5F6-4A7B-8C9D-0E1F2A3B4C5D',")
-  L.push("  clientudid='9f8e7d6c5b4a39281706f5e4d3c2b1a0')")
+  L.push("  openudid=" + JSON.stringify(dev.openudid) + ", cdid=" + JSON.stringify(dev.cdid) + ",")
+  L.push("  clientudid=" + JSON.stringify(dev.clientudid) + ")")
   L.push("cookie = " + JSON.stringify(cookie))
   L.push("base = {'device_platform':'iphone','aid':'1128','channel':'App%20Store','app_name':'aweme',")
   L.push(" 'version_code':'40.4.0','version_name':'40.4.0','device_type':'iPhone17,3','os_version':'27.0.1',")
-  L.push(" 'iid':'7683339722235938341','device_id':'1923489864614387'}")
+  L.push(" 'iid':" + JSON.stringify(dev.iid) + ",'device_id':" + JSON.stringify(dev.deviceId) + "}")
   // call() 的 hard budget：urllib 的 timeout 只管「单次读」，服务端慢慢吐数据时
   // 单次读不会超时、总时长却能拖到 100s+（2026-11-03 实测）→ 必须自己卡墙钟。
   // 分块读 + 每块检查剩余时间：超了立刻抛，最多比 budget 多一个读超时（6s）。
@@ -3379,16 +3421,18 @@ async function fetchCommentsViaWeb(awemeId: string, cursor = 0): Promise<{ comme
  * 同理 App 端的主评论接口返回空 → 主评论继续走 web，只有回复走 App。
  */
 const REPLY_UA = "Aweme/404017 CFNetwork/3896.100.1.2.1 Darwin/27.0.0"
-const REPLY_QUERY_BASE =
-  "device_platform=iphone&aid=1128&app_name=aweme&version_code=40.4.0&version_name=40.4.0" +
-  "&device_type=iPhone17%2C3&os_version=27.0.1&channel=App%20Store" +
-  "&iid=7683339722235938341&device_id=1923489864614387"
+function replyQueryBase(): string {
+  const d = deviceIds()
+  return "device_platform=iphone&aid=1128&app_name=aweme&version_code=40.4.0&version_name=40.4.0" +
+    "&device_type=iPhone17%2C3&os_version=27.0.1&channel=App%20Store" +
+    "&iid=" + encodeURIComponent(d.iid) + "&device_id=" + encodeURIComponent(d.deviceId)
+}
 
 async function fetchReplies(awemeId: string, commentId: string, cursor = 0): Promise<{ comments: CommentInfo[]; hasMore: boolean; cursor: number } | null> {
   const cookie = (Storage.get<string>(KEY_COOKIE) || "").trim()
   if (!cookie) return null
   const qs =
-    REPLY_QUERY_BASE +
+    replyQueryBase() +
     "&item_id=" + encodeURIComponent(awemeId) +
     "&comment_id=" + encodeURIComponent(commentId) +
     "&cursor=" + cursor + "&count=" + COMMENT_PAGE_SIZE + "&item_type=0"

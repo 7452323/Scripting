@@ -3,23 +3,23 @@ import {
   VStack, HStack, Text, Button, TextField, Toggle,
   Spacer, ScrollView, Image, LazyVGrid, ProgressView,
   useState, useEffect, useMemo, useCallback, useRef, fetch, VideoPlayer,
-  NavigationStack, List, Section, GeometryReader, WebView, Menu, Group,
+  NavigationStack, List, Section, GeometryReader, WebView, Menu,
   ZStack, VideoPlaybackView, Rectangle, LazyVStack, Circle,
 } from "scripting"
 import { abogusFromQuery } from "./abogus"
+import { EMOJI_MAP } from "./emoji"
 
 // (download 函数运行时不存在，已改用 fetch + Data + FileManager)
 // Data.fromArrayBuffer 由运行时 Data 类提供，无需 custom declare
 
 const KEY_SEC_UID = "douyin_sec_uid"
-const KEY_HISTORY = "douyin_history"
 const KEY_SAVED_USERS = "douyin_saved_users"
 const KEY_COOKIE = "douyin_cookie"
 const KEY_UIFID = "douyin_uifid"
 const KEY_DEVICE_ID = "douyin_device_id"
 const KEY_INSTALL_ID = "douyin_install_id"
 const KEY_SEEN_VERSION = "seen_version"
-const SCRIPT_VERSION = "3.9"
+const SCRIPT_VERSION = "3.13.10"
 
 // 运行时全局对象
 declare const screen: { width: number; height: number; scale: number } | undefined
@@ -36,7 +36,6 @@ interface ImageInfo {
   url: string        // 静态图片 URL
   videoUrl?: string  // 动图视频 URL（API 中部分图片带此字段）
 }
-interface HistoryItem extends VideoInfo { viewed_at: number }
 interface SavedUser { id: string; nickname: string; avatar: string; savedAt: number; shortId?: string; totalFavorited?: number; followingCount?: number; followerCount?: number; signature?: string; ipLocation?: string; gender?: number; awemeCount?: number }
 
 const MOBILE_UA = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1"
@@ -168,6 +167,17 @@ function safeJSONParse(text: string | null | undefined): unknown | null {
     } catch {}
   }
   return null
+}
+
+/**
+ * 抖音的 aweme_id 是 19 位数字，**超过 JS 安全整数**。若上游把它当裸数字回，
+ * `JSON.parse` 会四舍五入（典型特征：id 尾部一串 0）→ 拿去请求详情/下载就是
+ * 「查不到 / 服务异常」，看着像风控其实是精度问题。
+ * 解析前先给 16~20 位的裸整数加引号（不要给 regex 加边界，会漏匹配）。
+ */
+function parseJsonKeepBigInts(raw: string): any {
+  const patched = raw.replace(/([:\[,]\s*)(\d{16,20})(?=\s*[,}\]])/g, '$1"$2"')
+  return JSON.parse(patched)
 }
 
 /**
@@ -897,7 +907,7 @@ async function downloadWithProgress(
 }
 
 /**
- * 内联下载：解析无水印 → 下载 → 存相册。进度回调 0~1，不弹 ShareProgressView。
+ * 内联下载：解析无水印 → 下载 → 存相册。进度回调 0~1，不弹独立进度页。
  * 返回 { ok, message }；ok 时 message = "下载完成"。
  */
 async function downloadToPhotos(
@@ -966,273 +976,6 @@ async function downloadToPhotos(
   }
 }
 
-/**
- * 展示保存/分享选择界面
- */
-async function shareVideo(video: VideoInfo, isImage: boolean, animIdx?: number) {
-  const shareUrl = getShareUrl(video)
-  // 如果传入了图片索引，使用该索引的图片信息
-  const imgInfo = animIdx !== undefined ? video.images[animIdx] : video.images[0]
-  await Navigation.present(
-    <ShareProgressView
-      video={video}
-      shareUrl={shareUrl}
-      isImage={isImage}
-      originalUrl={isImage ? (imgInfo?.url || "") : video.play_url}
-      imageVideoUrl={isImage ? (imgInfo?.videoUrl || "") : ""}
-      imageIndex={animIdx ?? 0}
-    />
-  )
-}
-
-const EXPORT_STEPS = ["解析", "下载", "保存"]
-
-function ExportStepIndicator({ currentStep }: { currentStep: number }) {
-  return (
-    <HStack frame={{ maxWidth: "infinity" }} spacing={8} padding={{ horizontal: 4 }}>
-      {EXPORT_STEPS.map((label, idx) => {
-        const order = idx + 1
-        const done = currentStep > order
-        const active = currentStep === order
-        return (
-          <HStack key={label} spacing={6} frame={{ maxWidth: "infinity" }}>
-            <VStack frame={{ width: 22, height: 22 }} alignment="center" background={done ? "systemGreen" : (active ? "systemBlue" : "systemGray5")} clipShape={{ type: "rect", cornerRadius: 11 }}>
-              <Text font="caption2" foregroundStyle={done || active ? "white" : "secondaryLabel"}>{done ? "✓" : String(order)}</Text>
-            </VStack>
-            <Text font="caption" foregroundStyle={active ? "label" : "secondaryLabel"}>{label}</Text>
-          </HStack>
-        )
-      })}
-    </HStack>
-  )
-}
-
-// ─── 分享进度视图 ───
-function ShareProgressView({ video, shareUrl, isImage, originalUrl, imageVideoUrl, imageIndex }: {
-  video: VideoInfo
-  shareUrl: string
-  isImage: boolean
-  originalUrl: string
-  imageVideoUrl: string
-  imageIndex: number
-}) {
-  const dismiss = Navigation.useDismiss()
-  const [step, setStep] = useState(0)         // 0=准备, 1=去水印, 2=下载, 3=保存, 4=完成, -1=失败
-  const [progressText, setProgressText] = useState("准备导出...")
-  const [statusTitle, setStatusTitle] = useState("准备导出")
-  const [errorMsg, setErrorMsg] = useState("")
-  const [detailLines, setDetailLines] = useState<string[]>([])
-  const [showDetails, setShowDetails] = useState(false)
-  const [progressRatio, setProgressRatio] = useState(0)
-  const addDetail = (line: string) => setDetailLines(prev => [...prev.slice(-7), line])
-
-  useEffect(() => {
-    ;(async () => {
-      try {
-        // 步骤1：通过 WebView 解析抖音页面获取无水印资源
-        setStep(1)
-        setProgressRatio(0.08)
-        setStatusTitle("正在解析资源")
-        setProgressText("正在获取无水印地址")
-        addDetail(`分享页: ${shareUrl}`)
-        
-        // 使用 WebView 解析抖音页面内嵌数据（不依赖第三方 API）
-        const result = await extractNoWatermarkUrl(video, isImage, imageIndex)
-        
-        addDetail(`页面解析完成，资源地址长度 ${result.url.length}`)
-        for (const n of lastPickNotes) addDetail(n)
-        
-        let targetUrl = result.url || ""
-
-        // 因为「低于画质下限」被拒绝时，绝不回退到更低清的地址
-        if (!targetUrl && lastPickBlockedReason) {
-          throw new Error(`${lastPickBlockedReason}；已按画质下限取消下载（要强下请把 MIN_VIDEO_SHORT_SIDE 设为 0）`)
-        }
-        // 如果解析失败，回退到原始地址
-        if (!targetUrl) {
-          addDetail("未解析到无水印地址，使用原始地址")
-          targetUrl = originalUrl
-        } else {
-          addDetail(`已获取无水印地址${result.imageUrls.length > 0 ? "，图文共 " + result.imageUrls.length + " 张" : ""}`)
-        }
-        
-        if (!targetUrl) {
-          throw new Error(lastDetailFilterReason
-            ? `无法获取下载地址：该作品已被平台限制（${lastDetailFilterReason}），非本客户端问题`
-            : "无法获取下载地址（原始地址也为空）")
-        }
-        // 锁定 targetUrl 为不可变常量，方便后续窄化
-        const finalTargetUrl = targetUrl
-        addDetail(`下载地址已确认，长度 ${finalTargetUrl.length}`)
-        
-        // 动图处理：如果图片有伴随的视频 URL，下载视频后转换为 Live Photo
-        const isAnimatedImage = isImage && imageVideoUrl.length > 0
-        const downloadUrl = isAnimatedImage ? imageVideoUrl : finalTargetUrl
-        if (isAnimatedImage) {
-          addDetail("检测到动态图视频源，将保存为 Live Photo")
-        }
-        
-        // 步骤2：下载文件（带百分比进度）
-        setStep(2)
-        setProgressRatio(0.18)
-        setStatusTitle("正在下载")
-        setProgressText("正在下载媒体文件")
-        
-        // 检测是否是 GIF 动图
-        const isGif = !isAnimatedImage && isGifUrl(downloadUrl)
-        const ext = isAnimatedImage ? "mp4" : (isImage ? (isGif ? "gif" : "jpg") : "mp4")
-        const fileName = `${video.aweme_id}${isAnimatedImage ? "_video" : (isGif ? "_" + (originalUrl || "").split("/").pop()?.split("?")[0].replace(/[^a-zA-Z0-9]/g, "").substring(0, 10) : "")}.${ext}`
-        
-        addDetail(`文件名: ${fileName}${isGif ? "，GIF" : ""}`)
-        
-        // 使用分块下载获取实时进度（4MB/块，失败自动重试）
-        const data = await downloadWithProgress(
-          downloadUrl,
-          { "User-Agent": MOBILE_UA, "Referer": "https://www.douyin.com/" },
-          (downloaded, total) => {
-            if (total > 0) {
-              // 有总大小时显示 "36.5/50.0 M" 格式
-              const ratio = downloaded / total
-              setProgressRatio(0.18 + ratio * 0.62)
-              setProgressText(`${formatBytes(downloaded)} / ${formatBytes(total)} (${(ratio * 100).toFixed(0)}%)`)
-            } else {
-              // 无总大小时显示已下载量
-              setProgressText(`已下载 ${formatBytes(downloaded)}`)
-            }
-          },
-          // 复用探测结果：白拿总大小 + 首块（省两次往返）
-          lastProbe.url === downloadUrl ? { total: lastProbe.total, head: lastProbe.head } : undefined
-        )
-        
-        if (!data) {
-          throw new Error("下载数据为空")
-        }
-        
-        setProgressRatio(0.82)
-        addDetail(`下载完成，共 ${formatBytes(data.size)}`)
-        
-        // 如果下载后发现是 GIF（magic bytes 检测），修正扩展名
-        const actuallyGif = isGif || isGifData(data)
-        const finalExt = isAnimatedImage ? "mp4" : (isImage ? (actuallyGif ? "gif" : "jpg") : "mp4")
-        // 重新生成正确的文件名
-        const baseFileName = `${video.aweme_id}${isAnimatedImage ? "_video" : (actuallyGif ? "_gif" : "")}`
-        const finalFileName = `${baseFileName}.${finalExt}`
-        
-        if (actuallyGif && ext !== finalExt) {
-          addDetail("下载后检测到 GIF，已修正文件格式")
-        }
-        
-        // 步骤3：写入 Documents + 保存到相册
-        setStep(3)
-        setProgressRatio(0.88)
-        setStatusTitle("正在保存")
-        setProgressText("正在写入相册")
-        
-        const docPath = FileManager.documentsDirectory + finalFileName
-        await writeDataFile(docPath, data)
-        addDetail(`已写入临时文件，${data.size} 字节`)
-        
-        // 保存到相册：
-        // 1. 动图（带视频URL的）→ 转换并保存为 Live Photo，失败时回退 MP4
-        // 2. GIF 动图 → Data 模式保存保留动画
-        // 3. 普通图片 → 路径模式保存
-        // 4. 视频 → 路径模式保存
-        let savedOk = false
-        if (isAnimatedImage) {
-          try {
-            setProgressText("正在生成 Live Photo")
-            addDetail("正在生成 Live Photo 资源")
-            const pair = await createLivePhotoPairFromVideoPath(docPath, `${video.aweme_id}_livephoto_${Date.now()}`)
-            await Photos.saveLivePhoto({ imagePath: pair.imagePath, videoPath: pair.videoPath, shouldMoveFile: true })
-            savedOk = true
-            addDetail(`Live Photo 已保存，${pair.duration.toFixed(1)}s${pair.reencoded ? "，已重编码" : ""}`)
-            try { await FileManager.remove(docPath) } catch {}
-          } catch (liveErr: any) {
-            addDetail(`Live Photo 保存失败，回退 MP4: ${liveErr?.message || String(liveErr)}`)
-            savedOk = await Photos.saveVideo(docPath, { fileName: finalFileName, shouldMoveFile: true })
-            addDetail(`动态图已回退保存为 MP4${savedOk ? "" : "，失败"}`)
-          }
-        } else if (actuallyGif) {
-          // GIF 动图：用 Data 直接保存，保留动画
-          savedOk = await Photos.savePhoto(data, { fileName: finalFileName })
-          if (savedOk) {
-            try { await FileManager.remove(docPath) } catch {}
-          }
-          addDetail(`GIF 动图已保存${savedOk ? "" : "，失败"}`)
-        } else if (isImage) {
-          savedOk = await Photos.savePhoto(docPath, { fileName: finalFileName, shouldMoveFile: true })
-          addDetail(`图片已保存${savedOk ? "" : "，失败"}`)
-        } else {
-          savedOk = await Photos.saveVideo(docPath, { fileName: finalFileName, shouldMoveFile: true })
-          addDetail(`视频已保存${savedOk ? "" : "，失败"}`)
-        }
-        addDetail(`保存${savedOk ? "成功" : "失败"}`)
-        
-        let sharedOk = false
-        if (!savedOk) {
-          addDetail("Photos 保存失败，打开系统分享")
-          sharedOk = await ShareSheet.present([docPath])
-          if (!sharedOk) throw new Error("相册保存失败，且未完成系统分享")
-        }
-        
-        setStep(4)
-        setProgressRatio(1)
-        setStatusTitle(savedOk ? "已保存到相册" : "已通过系统分享")
-        setProgressText(isAnimatedImage && savedOk ? "动态照片已保存" : (savedOk ? "导出完成" : "分享已完成"))
-        
-      } catch (e: any) {
-        setStep(-1)
-        const msg = (e?.message || String(e) || JSON.stringify(e) || "未知错误").substring(0, 200)
-        setProgressRatio(0)
-        setStatusTitle("导出失败")
-        setErrorMsg(msg)
-        addDetail(`失败: ${msg}`)
-      }
-    })()
-  }, [])
-
-  const isBusy = step > 0 && step < 4
-  const iconName = step === 4 ? "checkmark.circle.fill" : (step === -1 ? "xmark.circle.fill" : "arrow.down.circle")
-  const iconColor = step === 4 ? "systemGreen" : (step === -1 ? "systemRed" : "systemBlue")
-  const progressWidth = Math.max(8, Math.min(260, 260 * progressRatio))
-
-  return (
-    <VStack frame={{ maxWidth: "infinity", maxHeight: "infinity" }} background="systemBackground" padding={24} spacing={18} alignment="center">
-      <Spacer />
-      <VStack frame={{ width: 72, height: 72 }} alignment="center" background="secondarySystemBackground" clipShape={{ type: "rect", cornerRadius: 36 }}>
-        {isBusy ? <ProgressView foregroundStyle="systemBlue" /> : <Image systemName={iconName} font="largeTitle" foregroundStyle={iconColor} />}
-      </VStack>
-      <Text font="title3" bold>{statusTitle}</Text>
-      <Text font="subheadline" foregroundStyle={step === -1 ? "systemRed" : "secondaryLabel"} multilineTextAlignment="center" lineLimit={3}>
-        {step === -1 ? errorMsg : progressText}
-      </Text>
-      {step > 0 && step !== -1 ? <ExportStepIndicator currentStep={step} /> : null}
-      {isBusy ? (
-        <VStack frame={{ width: 260, height: 6, alignment: "leading" }} background="systemGray5" clipShape={{ type: "rect", cornerRadius: 3 }}>
-          <VStack frame={{ width: progressWidth, height: 6 }} background="systemBlue" clipShape={{ type: "rect", cornerRadius: 3 }} />
-        </VStack>
-      ) : null}
-      {detailLines.length > 0 ? (
-        <VStack frame={{ maxWidth: "infinity" }} spacing={8} padding={{ top: 6 }}>
-          <Button action={() => setShowDetails(!showDetails)}>
-            <HStack spacing={6}>
-              <Image systemName={showDetails ? "chevron.up" : "chevron.down"} font="caption" foregroundStyle="secondaryLabel" />
-              <Text font="caption" foregroundStyle="secondaryLabel">诊断信息</Text>
-            </HStack>
-          </Button>
-          {showDetails ? (
-            <ScrollView frame={{ maxWidth: "infinity", maxHeight: 140 }}>
-              <VStack spacing={4} frame={{ maxWidth: "infinity" }} alignment="leading">
-                {detailLines.map((s, i) => <Text key={i} font="caption2" foregroundStyle="tertiaryLabel" lineLimit={3}>{s}</Text>)}
-              </VStack>
-            </ScrollView>
-          ) : null}
-        </VStack>
-      ) : null}
-      <Spacer />
-      {step >= 4 || step === -1 ? <Button title="关闭" action={() => dismiss()} /> : null}
-    </VStack>
-  )}
 
 // ─── 动图/图片单页组件 ──—
 // ─── 播放页（v3.6） ───
@@ -1309,27 +1052,57 @@ function PlayerRailButton({ systemName, label, onTap, busy, active, tint, progre
 }
 
 // ─── 本地收藏（点赞做不了，见下方 fetchComments 的注释） ───
+// ⚠️ 3.13 起这里存的是**整条作品**（VideoInfo + fav_at），不再是 id 字符串：
+// 收藏页要能直接出卡片，只有 id 是渲染不出封面/标题的。
 const KEY_FAVORITES = "douyin_favorites"
-function loadFavoriteIds(): string[] {
+type FavItem = VideoInfo & { fav_at: number }
+
+/** 存储里可能同时存在两种形态：老版本只存了的 id 字符串，新版本存的整条作品对象 */
+function loadRawFavorites(): any[] {
   try {
     const raw = Storage.get<string>(KEY_FAVORITES) || ""
-    const arr = raw ? JSON.parse(raw) : []
-    return Array.isArray(arr) ? arr.map((x: any) => String(x)) : []
+    if (!raw) return []
+    const arr = JSON.parse(raw)
+    return Array.isArray(arr) ? arr : []
   } catch { return [] }
 }
-function isFavorited(id: string): boolean {
-  return !!id && loadFavoriteIds().indexOf(id) >= 0
+function writeRawFavorites(arr: any[]) { Storage.set(KEY_FAVORITES, JSON.stringify(arr.slice(0, 2000))) }
+
+/** 能渲染成卡片的条目（对象形态）；老版本的纯 id 没法显示封面/标题，不列出来 */
+function loadFavorites(): FavItem[] {
+  return loadRawFavorites()
+    .filter((x: any) => x && typeof x === "object" && x.aweme_id)
+    .map((x: any) => ({ ...x, fav_at: Number(x.fav_at) || 0 } as FavItem))
+    .sort((a, b) => b.fav_at - a.fav_at)
 }
-/** 返回切换后的状态 */
-function toggleFavorite(id: string): boolean {
-  if (!id) return false
-  const list = loadFavoriteIds()
-  const i = list.indexOf(id)
-  if (i >= 0) { list.splice(i, 1); Storage.set(KEY_FAVORITES, JSON.stringify(list)); return false }
-  list.unshift(id)
-  Storage.set(KEY_FAVORITES, JSON.stringify(list.slice(0, 2000)))
+
+/** 所有已收藏的 id（含老形态）——心形按钮靠它保持亮/hollow */
+function favoriteIds(): string[] {
+  return loadRawFavorites()
+    .map((x: any) => (typeof x === "string" ? x : x?.aweme_id))
+    .filter((x: any) => !!x)
+    .map((x: any) => String(x))
+}
+function isFavorited(id: string): boolean {
+  return !!id && favoriteIds().indexOf(id) >= 0
+}
+/** 传入整条作品；返回切换后的状态 */
+function toggleFavorite(video: VideoInfo): boolean {
+  if (!video?.aweme_id) return false
+  const raw = loadRawFavorites()
+  const i = raw.findIndex((x: any) => (typeof x === "string" ? x : x?.aweme_id) === video.aweme_id)
+  if (i >= 0) { raw.splice(i, 1); writeRawFavorites(raw); return false }
+  raw.unshift({ ...video, fav_at: Date.now() })
+  writeRawFavorites(raw)
   return true
 }
+function removeFavorite(id: string) {
+  if (!id) return
+  const raw = loadRawFavorites()
+  const i = raw.findIndex((x: any) => (typeof x === "string" ? x : x?.aweme_id) === id)
+  if (i >= 0) { raw.splice(i, 1); writeRawFavorites(raw) }
+}
+function clearFavorites() { writeRawFavorites([]) }
 
 function ImagePageOverlay({ badgeText, pageWidth, pageHeight, loading }: {
   badgeText: string
@@ -1478,7 +1251,171 @@ function relativeTime(sec: number): string {
   return `${date.getMonth() + 1}月${date.getDate()}日`
 }
 
-function CommentRow({ c }: { c: CommentInfo }) {
+// ─── 富文本：把 [表情] 变成真图片 ───
+// Text 组件只接受字符串（内联 Image 会报 Element 类型错），
+// 所以先把文本切成「文字段 / 表情段」，再按宽度单位分行，每行用 HStack 混排。
+
+type RichTok = { t: "text"; s: string } | { t: "emoji"; url: string }
+
+/** 把评论文本切成「文字段 / 表情段」；不认识的 [xxx] 保留为普通文字 */
+export function splitRich(text: string): RichTok[] {
+  const out: RichTok[] = []
+  const re = /\[[^\[\]]{1,8}\]/g
+  let last = 0
+  let m: RegExpExecArray | null
+  while ((m = re.exec(text)) !== null) {
+    const url = EMOJI_MAP[m[0]]
+    if (!url) continue
+    if (m.index > last) out.push({ t: "text", s: text.slice(last, m.index) })
+    out.push({ t: "emoji", url })
+    last = m.index + m[0].length
+  }
+  if (last < text.length) out.push({ t: "text", s: text.slice(last) })
+  return out.length ? out : [{ t: "text", s: text }]
+}
+
+const isAscii = (ch: string) => ch.charCodeAt(0) < 0x100
+
+/** 按宽度单位切行：汉字 1、ASCII 0.55、表情 1.25 */
+export function layoutRich(toks: RichTok[], maxUnits: number): RichTok[][] {
+  const lines: RichTok[][] = []
+  let cur: RichTok[] = []
+  let used = 0
+  const flush = () => { if (cur.length) { lines.push(cur); cur = []; used = 0 } }
+  for (const tok of toks) {
+    if (tok.t === "emoji") {
+      if (used + 1.25 > maxUnits) flush()
+      cur.push(tok)
+      used += 1.25
+      continue
+    }
+    let buf = ""
+    for (const ch of tok.s) {
+      const u = isAscii(ch) ? 0.55 : 1
+      if (used + u > maxUnits && (buf || cur.length)) {
+        if (buf) { cur.push({ t: "text", s: buf }); buf = "" }
+        flush()
+      }
+      buf += ch
+      used += u
+    }
+    if (buf) cur.push({ t: "text", s: buf })
+  }
+  flush()
+  return lines.length ? lines : [[{ t: "text", s: "" }]]
+}
+
+/** 网络图统一走「fetch 字节 → UIImage」：Image imageUrl 实测不出图（截图空白），只能自己解 */
+/** 缓存上限：只缓存小图（表情/缩略图）；评论原图 6MB+ 不缓存，避免堆内存 */
+const IMG_CACHE_MAX = 64
+const IMG_CACHE_MAX_WIDTH = 600
+const IMG_RETRY_MS = 60_000
+const imageCache = new Map<string, any>()
+const imageWaiters = new Map<string, ((v: any) => void)[]>()
+const imageFailedAt = new Map<string, number>()
+
+export function loadRemoteImage(url: string): Promise<any> {
+  const hit = imageCache.get(url)
+  if (hit) return Promise.resolve(hit)
+  const failedAt = imageFailedAt.get(url) || 0
+  if (failedAt && Date.now() - failedAt < IMG_RETRY_MS) return Promise.resolve(null)
+  return new Promise((resolve) => {
+    const list = imageWaiters.get(url)
+    if (list) { list.push(resolve); return }
+    imageWaiters.set(url, [resolve])
+    void (async () => {
+      let img: any = null
+      try {
+        const res = await timeoutFetch(fetch(url, {
+          headers: { "User-Agent": DESKTOP_UA, "Referer": "https://www.douyin.com/" },
+        }), 20000)
+        if (res.ok) {
+          const data: any = await res.data()
+          img = UIImage.fromData(data)
+        }
+      } catch { }
+      if (img) {
+        imageFailedAt.delete(url)
+        if ((img.width || 0) <= IMG_CACHE_MAX_WIDTH) {
+          imageCache.set(url, img)
+          while (imageCache.size > IMG_CACHE_MAX) {
+            const oldest = imageCache.keys().next().value
+            if (oldest === undefined) break
+            imageCache.delete(oldest)
+          }
+        }
+      } else {
+        imageFailedAt.set(url, Date.now())
+      }
+      const ws = imageWaiters.get(url) || []
+      imageWaiters.delete(url)
+      for (const w of ws) w(img)
+    })()
+  })
+}
+
+/** 带占位与缓存的网络图 */
+export function RemoteImage({ url, width, height, radius = 0 }: { url: string; width: number; height: number; radius?: number }) {
+  const [img, setImg] = useState<any>(() => imageCache.get(url) || null)
+  useEffect(() => {
+    if (img || !url) return
+    let alive = true
+    void loadRemoteImage(url).then((v) => { if (alive && v) setImg(v) })
+    return () => { alive = false }
+  }, [url])
+  if (!img) {
+    return <VStack frame={{ width, height }} background="white" opacity={0.12}
+      clipShape={{ type: "rect", cornerRadius: radius }}><Spacer /></VStack>
+  }
+  return <Image image={img} resizable scaleToFill frame={{ width, height }}
+    clipShape={{ type: "rect", cornerRadius: radius }} />
+}
+
+/** 评论正文：文字 + 真表情混排 */
+function RichText({ text, size = 14, opacity = 1, maxUnits = 21 }: { text: string; size?: number; opacity?: number; maxUnits?: number }) {
+  const toks = splitRich(text)
+  const hasEmoji = toks.some((t) => t.t === "emoji")
+  if (!hasEmoji) {
+    return <Text font={size} foregroundStyle="white" opacity={opacity} lineSpacing={2}>{text}</Text>
+  }
+  const lines = layoutRich(toks, maxUnits)
+  return (
+    <VStack spacing={1} alignment="leading" frame={{ maxWidth: "infinity", alignment: "leading" }}>
+      {lines.map((line, i) => (
+        <HStack key={i} spacing={1} alignment="center">
+          {line.map((tok, j) => tok.t === "emoji"
+            ? <RemoteImage key={j} url={tok.url} width={size + 3} height={size + 3} />
+            : <Text key={j} font={size} foregroundStyle="white" opacity={opacity}>{tok.s}</Text>)}
+        </HStack>
+      ))}
+    </VStack>
+  )
+}
+
+/** 评论里的图片缩略（点击预览原图） */
+function CommentImages({ urls, onPreview }: { urls: CommentImage[]; onPreview: (u: string) => void }) {
+  if (!urls.length) return null
+  return (
+    <HStack spacing={6} padding={{ top: 4 }}>
+      {urls.slice(0, 3).map((it) => (
+        <Button key={it.thumb} action={() => onPreview(it.full)} padding={0}>
+          <RemoteImage url={it.thumb} width={62} height={62} radius={8} />
+        </Button>
+      ))}
+    </HStack>
+  )
+}
+
+type ReplyState = { items: CommentInfo[]; loading: boolean; failed: boolean; hasMore: boolean; cursor: number }
+
+function CommentRow({ c, replies, expanded, onToggle, onLoadMore, onPreview }: {
+  c: CommentInfo
+  replies?: ReplyState
+  expanded: boolean
+  onToggle: () => void
+  onLoadMore: () => void
+  onPreview: (u: string) => void
+}) {
   return (
     <HStack spacing={10} frame={{ maxWidth: "infinity" }} padding={{ vertical: 8 }}>
       {c.avatar ? (
@@ -1492,14 +1429,45 @@ function CommentRow({ c }: { c: CommentInfo }) {
       )}
       <VStack spacing={3} alignment="leading" frame={{ maxWidth: "infinity", alignment: "leading" }}>
         <Text font={12} foregroundStyle="white" opacity={0.6} lineLimit={1}>{c.nickname || "抖音用户"}</Text>
-        <Text font={14} foregroundStyle="white" lineSpacing={2}>{c.text}</Text>
+        <RichText text={c.text} size={14} />
+        <CommentImages urls={c.images} onPreview={onPreview} />
         <HStack spacing={10}>
           <Text font={11} foregroundStyle="white" opacity={0.45}>{relativeTime(c.create_time)}</Text>
           {c.ip_label ? <Text font={11} foregroundStyle="white" opacity={0.45}>{c.ip_label}</Text> : null}
-          {c.reply_count > 0 ? <Text font={11} foregroundStyle="white" opacity={0.45}>{c.reply_count} 条回复</Text> : null}
           <Spacer />
           {c.digg_count > 0 ? <Text font={11} foregroundStyle="white" opacity={0.45}>{formatCount(c.digg_count)} 赞</Text> : null}
         </HStack>
+        {/* 楼中楼：有回复才出按钮；展开后回复缩进显示在这条评论下方 */}
+        {c.reply_count > 0 ? (
+          <Button action={onToggle} padding={{ top: 2 }}>
+            <Text font={11} foregroundStyle="white" opacity={0.55} contentShape="rect">
+              {expanded ? "收起回复" : `展开 ${formatCount(c.reply_count)} 条回复`}
+            </Text>
+          </Button>
+        ) : null}
+        {expanded ? (
+          <VStack spacing={8} padding={{ top: 6, leading: 10 }} frame={{ maxWidth: "infinity", alignment: "leading" }}>
+            {replies?.loading ? <ProgressView tint="white" /> : null}
+            {(replies?.items || []).map((r) => (
+              <VStack key={r.cid} spacing={2} alignment="leading" frame={{ maxWidth: "infinity", alignment: "leading" }}>
+                <Text font={11} foregroundStyle="white" opacity={0.5} lineLimit={1}>{r.nickname || "抖音用户"}</Text>
+                <RichText text={r.text} size={13} opacity={0.92} maxUnits={19} />
+                <CommentImages urls={r.images} onPreview={onPreview} />
+                <HStack spacing={8}>
+                  <Text font={10} foregroundStyle="white" opacity={0.4}>{relativeTime(r.create_time)}</Text>
+                  {r.ip_label ? <Text font={10} foregroundStyle="white" opacity={0.4}>{r.ip_label}</Text> : null}
+                  {r.digg_count > 0 ? <Text font={10} foregroundStyle="white" opacity={0.4}>{formatCount(r.digg_count)} 赞</Text> : null}
+                </HStack>
+              </VStack>
+            ))}
+            {replies?.failed && !replies?.loading ? (
+              <Text font={11} foregroundStyle="white" opacity={0.4}>暂无回复</Text>
+            ) : null}
+            {replies?.hasMore && !replies?.loading ? (
+              <Button title="加载更多回复" action={onLoadMore} />
+            ) : null}
+          </VStack>
+        ) : null}
       </VStack>
     </HStack>
   )
@@ -1509,23 +1477,63 @@ function CommentsPanel({ video, height, onClose }: { video: VideoInfo; height: n
   const [items, setItems] = useState<CommentInfo[]>([])
   const [busy, setBusy] = useState(true)
   const [err, setErr] = useState("")
-  const [cursor, setCursor] = useState(0)
-  const [hasMore, setHasMore] = useState(true)
+  const [hasMore, setHasMore] = useState(false)
+  // full=true 表示已经切到「登录态签名通道」（能拿到全部评论 + 可翻页），不再提示“仅前 N 条”
+  const [full, setFull] = useState(false)
+  // 楼中楼：按父评论 cid 存「回复列表状态」与「是否展开」
+  const [replies, setReplies] = useState<Record<string, ReplyState>>({})
+  const [openReplies, setOpenReplies] = useState<Record<string, boolean>>({})
+  // 图片预览（空 = 不显示浮层）与保存状态
+  const [preview, setPreview] = useState("")
+  const [previewImg, setPreviewImg] = useState<any>(null)
+  const [saving, setSaving] = useState(false)
+  const [saveMsg, setSaveMsg] = useState("")
+
+  useEffect(() => {
+    if (!preview) { setPreviewImg(null); return }
+    let alive = true
+    void loadRemoteImage(preview).then((v) => { if (alive) setPreviewImg(v) })
+    return () => { alive = false }
+  }, [preview])
   const loadingRef = useRef(false)
+  // 异步回调里不能靠 state 拿最新值（闭包会停在旧值）→ 镜像一份
+  const itemsRef = useRef<CommentInfo[]>([])
+  const cursorRef = useRef(0)
 
   const load = async (reset: boolean) => {
     if (loadingRef.current) return
     loadingRef.current = true
     if (reset) { setBusy(true); setErr("") }
     try {
-      const r = await fetchComments(video.aweme_id, reset ? 0 : cursor, 20)
-      setItems((prev) => {
-        if (reset) return r.comments
-        const seen = new Set(prev.map((c) => c.cid))
-        return prev.concat(r.comments.filter((c) => !seen.has(c.cid)))
-      })
-      setCursor(r.cursor)
-      setHasMore(r.hasMore && r.comments.length > 0)
+      // 翻页：只有登录态签名通道真的支持（免签 v2 的 cursor 是无效的）
+      if (!reset) {
+        const s = await fetchCommentsFull(video.aweme_id, cursorRef.current)
+        if (s) {
+          const base = itemsRef.current
+          const seen = new Set(base.map((c) => c.cid))
+          const fresh = s.comments.filter((c) => !seen.has(c.cid))
+          const next = base.concat(fresh)
+          itemsRef.current = next
+          cursorRef.current = s.cursor
+          setItems(next)
+          setFull(true)
+          setHasMore(s.hasMore && fresh.length > 0)
+          setBusy(false)
+          loadingRef.current = false
+          return
+        }
+      }
+      const r = await fetchComments(video.aweme_id, reset ? 0 : cursorRef.current, COMMENT_PAGE_SIZE)
+      const base = reset ? [] : itemsRef.current
+      const seen = new Set(base.map((c) => c.cid))
+      const fresh = r.comments.filter((c) => !seen.has(c.cid))
+      const next = base.concat(fresh)
+      itemsRef.current = next
+      cursorRef.current = r.cursor
+      setItems(next)
+      // ⚠️ 服务端不认翻页时会回同一批 → fresh=0 就判到底，
+      //    否则「加载更多」点了没反应、看着就像评论没加载完。
+      setHasMore(r.hasMore && fresh.length > 0)
       setErr("")
     } catch (e) {
       if (reset) setErr("评论加载失败（" + String((e as any)?.message || e).slice(0, 40) + "）")
@@ -1537,9 +1545,90 @@ function CommentsPanel({ video, height, onClose }: { video: VideoInfo; height: n
 
   useEffect(() => { void load(true) }, [])
 
+  /** 拉一页回复（cursor=0 为首次）*/
+  async function loadReplyPage(cid: string, cursor: number) {
+    setReplies((r) => ({
+      ...r,
+      [cid]: {
+        items: r[cid]?.items || [],
+        hasMore: r[cid]?.hasMore || false,
+        cursor: r[cid]?.cursor || 0,
+        failed: false,
+        loading: true,
+      },
+    }))
+    const res = await fetchReplies(video.aweme_id, cid, cursor)
+    setReplies((r) => {
+      const cur = r[cid] || { items: [], loading: false, failed: false, hasMore: false, cursor: 0 }
+      if (!res) {
+        // 服务端没给（0 字节/403）→ 明确标记失败，界面会写「服务端未提供回复内容」
+        return { ...r, [cid]: { ...cur, loading: false, failed: cur.items.length === 0 } }
+      }
+      const seen = new Set(cur.items.map((x) => x.cid))
+      const merged = cur.items.concat(res.comments.filter((x) => !seen.has(x.cid)))
+      return { ...r, [cid]: { items: merged, loading: false, failed: merged.length === 0, hasMore: res.hasMore, cursor: res.cursor } }
+    })
+  }
+
+  async function onToggleReplies(cid: string) {
+    const isOpen = !!openReplies[cid]
+    setOpenReplies((o) => ({ ...o, [cid]: !isOpen }))
+    if (isOpen) return
+    // 已经加载过（成功）就不再重复请求；失败过的允许重点重试
+    const st = replies[cid]
+    if (st && (st.items.length > 0 || st.loading)) return
+    await loadReplyPage(cid, 0)
+  }
+
+  // 首屏先秒出免签的 10 条；若作品评论数更多，再后台试一次「登录态签名通道」把完整列表换上来。
+  // 失败就保持 10 条（fetchCommentsViaWeb 是纯 fetch，不会阻塞面板）。
+  useEffect(() => {
+    let alive = true
+    void (async () => {
+      // ⚠️ 不要用 comment_count 当门槛：列表接口经常给 0（拿不到总数），
+      //    那样就永远不会去拉完整评论。有 Cookie 就试，没 Cookie 直接跳过。
+      const hasCookie = !!(Storage.get<string>(KEY_COOKIE) || "").trim()
+      if (!hasCookie) return
+      const r = await fetchCommentsFull(video.aweme_id, 0)
+      if (!alive || !r) return
+      if (r.comments.length <= itemsRef.current.length) return
+      itemsRef.current = r.comments
+      cursorRef.current = r.cursor
+      setItems(r.comments)
+      setHasMore(r.hasMore)
+      setFull(true)
+    })()
+    return () => { alive = false }
+  }, [])
+
+  /** 下载并保存当前预览图（评论区图片本来就是无水印原图） */
+  async function savePreview() {
+    if (!preview || saving) return
+    setSaving(true)
+    setSaveMsg("")
+    try {
+      const res = await timeoutFetch(fetch(preview, {
+        headers: { "User-Agent": DESKTOP_UA, "Referer": "https://www.douyin.com/" },
+      }), 20000)
+      if (!res.ok) throw new Error("HTTP " + res.status)
+      const data: any = await timeoutFetch(res.data(), 20000)
+      const img: any = UIImage.fromData(data)
+      let out: any = data
+      if (img) {
+        try { const p = img.toPNGData ? img.toPNGData() : null; if (p) out = p } catch { }
+        if (out === data) { try { const j = img.toJPEGData ? img.toJPEGData(0.95) : null; if (j) out = j } catch { } }
+      }
+      await Photos.savePhoto(out)
+      setSaveMsg("已保存到相册")
+    } catch (e: any) {
+      setSaveMsg("保存失败：" + String(e?.message || e).slice(0, 32))
+    }
+    setSaving(false)
+  }
+
   return (
-    <VStack frame={{ maxWidth: "infinity", height }} background="black" spacing={0}
-      clipShape={{ type: "rect", cornerRadius: 18 }}>
+    <ZStack frame={{ maxWidth: "infinity", height }} clipShape={{ type: "rect", cornerRadius: 18 }}>
+    <VStack frame={{ maxWidth: "infinity", maxHeight: "infinity" }} background="black" spacing={0}>
       <HStack frame={{ maxWidth: "infinity" }} padding={{ horizontal: 14, vertical: 12 }}>
         <Text font="headline" bold foregroundStyle="white">
           {video.comment_count > 0 ? `${formatCount(video.comment_count)} 条评论` : "评论"}
@@ -1552,7 +1641,17 @@ function CommentsPanel({ video, height, onClose }: { video: VideoInfo; height: n
       <ScrollView frame={{ maxWidth: "infinity", maxHeight: "infinity" }}>
         <LazyVStack frame={{ maxWidth: "infinity" }} padding={{ horizontal: 14, bottom: 30 }} alignment="leading">
           {err ? <Text font={13} foregroundStyle="white" opacity={0.6} padding={{ vertical: 20 }}>{err}</Text> : null}
-          {items.map((c) => <CommentRow key={c.cid} c={c} />)}
+          {items.map((c) => (
+            <CommentRow
+              key={c.cid}
+              c={c}
+              replies={replies[c.cid]}
+              expanded={!!openReplies[c.cid]}
+              onToggle={() => { void onToggleReplies(c.cid) }}
+              onLoadMore={() => { void loadReplyPage(c.cid, replies[c.cid]?.cursor || 0) }}
+              onPreview={setPreview}
+            />
+          ))}
           {busy ? <ProgressView tint="white" padding={{ vertical: 16 }} /> : null}
           {!busy && hasMore && items.length > 0 ? (
             <Button title="加载更多" action={() => { void load(false) }} padding={{ vertical: 12 }} />
@@ -1560,9 +1659,35 @@ function CommentsPanel({ video, height, onClose }: { video: VideoInfo; height: n
           {!busy && !hasMore && items.length === 0 && !err ? (
             <Text font={13} foregroundStyle="white" opacity={0.5} padding={{ vertical: 24 }}>还没有评论</Text>
           ) : null}
+          {/* 只有「只能用免签 10 条」时才提示；能拿到完整评论就不啰嗦 */}
+          {!full && !busy && items.length > 0 && video.comment_count > items.length ? (
+            <Text font={11} foregroundStyle="white" opacity={0.4} padding={{ vertical: 16 }} frame={{ maxWidth: "infinity", alignment: "leading" }}>
+              仅显示前 {items.length} 条热门评论{video.comment_count > 0 ? `（共 ${formatCount(video.comment_count)} 条）` : ""}·登录后可加载全部
+            </Text>
+          ) : null}
         </LazyVStack>
       </ScrollView>
     </VStack>
+      {preview ? (
+        <VStack frame={{ maxWidth: "infinity", maxHeight: "infinity" }} background="black" spacing={0}>
+          <HStack frame={{ maxWidth: "infinity" }} padding={{ horizontal: 14, vertical: 10 }}>
+            <Text font="headline" bold foregroundStyle="white">图片</Text>
+            <Spacer />
+            <Button title={saving ? "保存中…" : "保存"} action={() => { void savePreview() }} disabled={saving} />
+            <Button action={() => { setPreview(""); setSaveMsg("") }}>
+              <Image systemName="xmark.circle.fill" font={20} foregroundStyle="white" opacity={0.7}
+                padding={{ leading: 10 }} contentShape="rect" />
+            </Button>
+          </HStack>
+          {saveMsg ? <Text font={12} foregroundStyle="white" opacity={0.7} padding={{ bottom: 6 }}>{saveMsg}</Text> : null}
+          <ScrollView frame={{ maxWidth: "infinity", maxHeight: "infinity" }}>
+            {previewImg
+              ? <Image image={previewImg} resizable scaleToFit frame={{ maxWidth: "infinity" }} />
+              : <ProgressView tint="white" padding={{ vertical: 40 }} />}
+          </ScrollView>
+        </VStack>
+      ) : null}
+    </ZStack>
   )
 }
 
@@ -1844,11 +1969,11 @@ function VideoStage({ video, onClose, onSwipeUp, onSwipeDown }: {
     setCacheBusy(false)
   }
   const onFavorite = () => {
-    const now = toggleFavorite(video.aweme_id)
+    const now = toggleFavorite(video)
     setFaved(now)
-    showHint(now ? "已收藏到本地" : "已取消收藏")
+    showHint(now ? "已收藏" : "已取消收藏")
   }
-  // 内联下载（不跳 ShareProgressView）：按钮变圆形百分比，完成后提示「下载完成」
+  // 内联下载：按钮变圆形百分比，完成后提示「下载完成」
   const startDownload = async () => {
     if (dlBusy) return
     setDlBusy(true)
@@ -2269,9 +2394,6 @@ export function VideoPreviewView({ video, feed }: {
 }
 
 
-
-
-
 // ─── 打开视频（防双击） ───
 let _openingVideo = false
 /** 时间窗节流：Navigation.present 可能立即 resolve，锁一放开就连点第二下 → 再叠一层 700ms 窗口 */
@@ -2334,7 +2456,7 @@ async function openVideo(video: VideoInfo, _idx?: number, feedVideos?: VideoInfo
         }
       } catch { /* 补不到就照原样打开，至少封面/标题能看 */ }
     }
-    addToHistory(v)
+    // 不再记观看历史（3.13：历史页已换成收藏页）
     // 信息流模式：把当前列表一起带进去，播放页里上下滑就能切相邻作品
     const list = feedVideos && feedVideos.length > 0 ? feedVideos : [v]
     const start = typeof _idx === "number" && _idx >= 0 && _idx < list.length ? _idx : 0
@@ -2352,17 +2474,6 @@ async function openVideo(video: VideoInfo, _idx?: number, feedVideos?: VideoInfo
 function loadSecUid(): string { return Storage.get<string>(KEY_SEC_UID) || "" }
 function saveSecUid(uid: string) { Storage.set(KEY_SEC_UID, uid) }
 
-function loadHistory(): HistoryItem[] {
-  try { const raw = Storage.get<string>(KEY_HISTORY); if (!raw) return []; return Array.isArray(JSON.parse(raw)) ? JSON.parse(raw) : [] }
-  catch { return [] }
-}
-function saveHistory(items: HistoryItem[]) { Storage.set(KEY_HISTORY, JSON.stringify(items.slice(0, 500))) }
-function addToHistory(video: VideoInfo) {
-  const history = loadHistory(); const idx = history.findIndex((h) => h.aweme_id === video.aweme_id)
-  if (idx >= 0) history.splice(idx, 1)
-  history.unshift({ ...video, viewed_at: Date.now() }); saveHistory(history)
-  scheduleCloudSync()
-}
 function loadSavedUsers(): SavedUser[] {
   try { const raw = Storage.get<string>(KEY_SAVED_USERS); if (!raw) return []; return Array.isArray(JSON.parse(raw)) ? JSON.parse(raw) : [] }
   catch { return [] }
@@ -2577,7 +2688,7 @@ async function resolveViaSharePage(keyword: string): Promise<string> {
 // ─── API ───
 function awemeToVideoInfo(item: any): VideoInfo {
   return {
-    aweme_id: item.aweme_id || "", desc: item.desc || "", create_time: item.create_time || 0,
+    aweme_id: String(item.aweme_id ?? ""), desc: item.desc || "", create_time: item.create_time || 0,
     cover: pickBestUrl(item.video?.origin_cover?.url_list) || pickBestUrl(item.video?.cover?.url_list),
     play_url: bestPlayUrl(item.video),
     duration: item.video?.duration || 0, digg_count: item.statistics?.digg_count || 0,
@@ -2614,7 +2725,7 @@ function fixOrder(list: VideoInfo[]): VideoInfo[] {
 
 function parseAwemeResponse(rawJson: string): { videos: VideoInfo[]; maxCursor: number; hasMore: boolean } {
   let data: any
-  try { data = JSON.parse(rawJson) } catch { throw new Error("JSON 解析失败") }
+  try { data = parseJsonKeepBigInts(rawJson) } catch { throw new Error("JSON 解析失败") }
   if (data.status_code !== 0) throw new Error(`API 错误: ${data.status_msg || data.status_code}`)
   let awemeList: any[] = Array.isArray(data.aweme_list) ? data.aweme_list : []
   if (awemeList.length === 0) {
@@ -2639,64 +2750,6 @@ function parseAwemeResponse(rawJson: string): { videos: VideoInfo[]; maxCursor: 
     })
     .map(awemeToVideoInfo)
   return { videos: fixOrder(videos), maxCursor: data.max_cursor || 0, hasMore: data.has_more === 1 }
-}
-
-async function fetchViaWebView(secUid: string, cursor: number = 0): Promise<string> {
-  const apiUrl = `https://www.douyin.com/aweme/v1/web/aweme/post/?device_platform=web&aid=6383&sec_user_id=${encodeURIComponent(secUid)}&count=${POST_PAGE_SIZE}&max_cursor=${cursor}&cookie_enabled=true&platform=web&downlink=10`
-  const webView = new WebViewController({ ephemeral: false })
-  try {
-    webView.setCustomUserAgent(MOBILE_UA)
-    await webView.loadURL("https://www.douyin.com/")
-    await webView.waitForLoad()
-    let sig = ""
-    for (let i = 0; i < 15; i++) {
-      await sleep(2000)
-      try {
-        sig = await webView.evaluateJavaScript<string>("(document.cookie.match(/__ac_signature=([^;]+)/)||[])[1]||''")
-        if (sig && sig.length > 5) break
-      } catch {}
-    }
-    if (!sig || sig.length <= 5) {
-      try {
-        await webView.loadURL(`https://www.douyin.com/user/${encodeURIComponent(secUid)}`)
-        await webView.waitForLoad()
-        await sleep(3000)
-        for (let i = 0; i < 10; i++) {
-          await sleep(2000)
-          try {
-            sig = await webView.evaluateJavaScript<string>("(document.cookie.match(/__ac_signature=([^;]+)/)||[])[1]||''")
-            if (sig && sig.length > 5) break
-          } catch {}
-        }
-      } catch {}
-    }
-    if (!sig || sig.length <= 5) {
-      throw new Error("WebView 未获取到 __ac_signature。请在设置页填写 douyin.com Cookie 即可跳过此步骤。")
-    }
-    await webView.evaluateJavaScript(`
-      (function(){window.__API_DONE=0;window.__API_DATA='';try{
-        var x=new XMLHttpRequest();
-        x.open('GET','${apiUrl.replace(/'/g, "\\'")}',true);
-        x.setRequestHeader('Accept','application/json, text/plain, */*');
-        x.onload=function(){window.__API_DATA=x.responseText;window.__API_DONE=2};
-        x.onerror=function(){window.__API_DONE=1;window.__API_ERR='onerror'};
-        x.ontimeout=function(){window.__API_DONE=1;window.__API_ERR='timeout'};
-        x.timeout=20000;x.send()
-      }catch(e){window.__API_DONE=1;window.__API_ERR=String(e)}})()
-    `)
-    for (let i = 0; i < 15; i++) {
-      await sleep(1500)
-      try {
-        const done = await webView.evaluateJavaScript<string>("String(window.__API_DONE)")
-        if (done === "2") return await webView.evaluateJavaScript<string>("window.__API_DATA") || ""
-        if (done === "1") break
-      } catch {}
-    }
-    try {
-      const err = await webView.evaluateJavaScript<string>("window.__API_ERR || ''")
-      throw new Error(`WebView XHR 失败: ${err || '请求超时或无响应'}`)
-    } catch { throw new Error("WebView XHR 请求失败") }
-  } finally { webView.dispose() }
 }
 
 async function fetchViaCookie(secUid: string, cursor: number = 0): Promise<string> {
@@ -3147,9 +3200,20 @@ async function fetchUserPostsViaSigner(secUid: string, cursor: number = 0, batch
 
 
 // ─── 互动：评论（本机 2026-11-15 实测通的免签通道） ───
+/** 每页条数（网页接口实测单页就是 20 条） */
+const COMMENT_PAGE_SIZE = 20
+
 /**
- * 评论列表：`www.iesdouyin.com/web/api/v2/comment/list/` 免签名、免登录直接给 JSON。
+ * 评论列表（免签备用通道）：`www.iesdouyin.com/web/api/v2/comment/list/`。
  * 实测：200 / 53KB / 有 cid、text、user.nickname、digg_count、createTime、reply_comment_total、ip_label。
+ *
+ * ⚠️ 2026-11-29 三个作品实测（count=20 / 50、cursor=cid、offset、page 全试过）：
+ *  · **永远只返 10 条**（固定上限，与 count 无关）；
+ *  · 响应里**没有 has_more / total / cursor**，只有 `extra{logid,now}`；
+ *  · 任何翻页参数都回**同一批 cid**（overlap=10）⇒ 这个通道拿不到完整评论；
+ *  · 楼中楼 `/comment/list/reply/` 回 `Url doesn't match`（已下线）；
+ *  · `douyin.com/aweme/v1/web/comment/list/` 带 a_bogus 匿名访问：200 + **0 字节空包**（需登录态）。
+ * 所以面板只展示这 10 条，并明说“接口只提供前 N 条”，另给「在抖音查看全部」。
  *
  * ⚠️ 顺带记两个**此路不通**的通道（真机实测，别再浪费时间）：
  *  · App 端 `api5.../aweme/v1/comment/list/` 与 `/aweme/v1/commit/item/digg/`：200 + **0 字节空包**
@@ -3167,6 +3231,27 @@ interface CommentInfo {
   create_time: number
   reply_count: number
   ip_label: string
+  /** 评论里的图片（缩略图用于列表，原图用于预览/下载，均无水印） */
+  images: CommentImage[]
+}
+
+type CommentImage = { thumb: string; full: string }
+
+/** 取评论图片：全图优先 origin_url（原图无水印），缩略优先 thumb/medium/crop */
+export function commentImages(c: any): CommentImage[] {
+  const list = Array.isArray(c?.image_list) ? c.image_list : []
+  const pick = (o: any) => {
+    if (!o) return ""
+    if (Array.isArray(o)) return pickFirstUrl(o) || ""
+    return pickFirstUrl(o?.url_list) || ""
+  }
+  const out: CommentImage[] = []
+  for (const it of list) {
+    const full = pick(it?.origin_url) || pick(it?.download_url) || pick(it?.url_list)
+    const thumb = pick(it?.thumb_url) || pick(it?.medium_url) || pick(it?.crop_url) || full
+    if (full || thumb) out.push({ thumb: thumb || full, full: full || thumb })
+  }
+  return out
 }
 
 async function fetchComments(awemeId: string, cursor = 0, count = 20): Promise<{
@@ -3190,6 +3275,7 @@ async function fetchComments(awemeId: string, cursor = 0, count = 20): Promise<{
     create_time: Number(c?.createTime ?? c?.create_time) || 0,
     reply_count: Number(c?.reply_comment_total) || 0,
     ip_label: String(c?.ip_label || ""),
+    images: commentImages(c),
   }))
   return {
     comments,
@@ -3198,8 +3284,138 @@ async function fetchComments(awemeId: string, cursor = 0, count = 20): Promise<{
   }
 }
 
+/** Web 端签名 query（评论/回复共用）：拼参数 → 签 a_bogus → 返回可直接拼 URL 的串 */
+function webSignedQuery(extra: Record<string, string>): string {
+  const msToken = (() => {
+    const chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-="
+    let s = ""
+    for (let i = 0; i < 44; i++) s += chars[Math.floor(Math.random() * chars.length)]
+    return s
+  })()
+  const params: Record<string, string> = {
+    device_platform: "webapp", aid: "6383", channel: "channel_pc_web",
+    pc_client_type: "1", version_code: "170400", version_name: "17.4.0",
+    cookie_enabled: "true", screen_width: "1536", screen_height: "864",
+    browser_language: "zh-CN", browser_platform: "MacIntel", browser_name: "Safari",
+    browser_version: "605.1.15", browser_online: "true", engine_name: "WebKit",
+    engine_version: "605.1.15", os_name: "Mac OS", os_version: "10.15.7",
+    cpu_core_num: "8", device_memory: "8", platform: "PC", downlink: "10",
+    msToken,
+    ...extra,
+  }
+  // a_bogus 签的必须是「实际发出去的 query 串」
+  const signed = Object.keys(params).map((k) => `${pyQuote(k)}=${pyQuote(params[k])}`).join("&")
+  return signed + "&a_bogus=" + pyQuote(abogusFromQuery(signed, { ua: DESKTOP_UA }))
+}
 
+/** 带登录 Cookie 的 Web JSON 请求；非 200 / 空包 / 非 JSON 一律 null */
+async function webGetJson(path: string, extra: Record<string, string>, refererId: string): Promise<any | null> {
+  const cookie = (Storage.get<string>(KEY_COOKIE) || "").trim()
+  if (!cookie) return null
+  try {
+    const res = await timeoutFetch(fetch(`https://www.douyin.com${path}?${webSignedQuery(extra)}`, {
+      headers: {
+        "User-Agent": DESKTOP_UA,
+        "Referer": `https://www.douyin.com/video/${refererId}`,
+        "Accept": "application/json, text/plain, */*",
+        "Cookie": cookie,
+      },
+    }), 12000)
+    if (!res.ok) return null
+    const text = await timeoutFetch(res.text(), 12000)
+    if (!text) return null
+    return safeJSONParse(text)
+  } catch { return null }
+}
 
+function mapWebComments(arr: any[]): CommentInfo[] {
+  return arr.map((c: any) => ({
+    cid: String(c?.cid || ""),
+    text: String(c?.text || ""),
+    nickname: String(c?.user?.nickname || ""),
+    avatar: pickFirstUrl(c?.user?.avatar_thumb?.url_list) || "",
+    digg_count: Number(c?.digg_count) || 0,
+    create_time: Number(c?.create_time ?? c?.createTime) || 0,
+    reply_count: Number(c?.reply_comment_total) || 0,
+    ip_label: String(c?.ip_label || ""),
+    images: commentImages(c),
+  })).filter((c: CommentInfo) => !!c.cid)
+}
+
+/**
+ * 完整评论（网页通道）：`douyin.com/aweme/v1/web/comment/list/` + **登录 Cookie + a_bogus**。
+ * 2026-11-29 实测：这个接口不带 a_bogus 一律 0 字节；免签 v2 带登录 Cookie 也只给 10 条。
+ * 失败（空包/网络）返回 null，由调用方退回免签通道。
+ */
+async function fetchCommentsViaWeb(awemeId: string, cursor = 0): Promise<{ comments: CommentInfo[]; hasMore: boolean; cursor: number } | null> {
+  const j = await webGetJson("/aweme/v1/web/comment/list/", {
+    aweme_id: awemeId, cursor: String(cursor), count: String(COMMENT_PAGE_SIZE), item_type: "0",
+  }, awemeId)
+  if (!j) return null
+  const comments = mapWebComments(Array.isArray(j.comments) ? j.comments : [])
+  if (comments.length === 0) return null
+  return {
+    comments,
+    hasMore: Number(j.has_more) === 1,
+    cursor: Number(j.cursor) || cursor + comments.length,
+  }
+}
+
+/**
+ * 楼中楼（回复）—— 2026-11-29 打通：走 **App 端免签**通道。
+ *
+ * 直据（真机实测）：
+ *   host  = api5-normal-c-lq.amemv.com（api3 同效）
+ *   path  = /aweme/v1/comment/list/reply/
+ *   UA    = Aweme/404017 CFNetwork/…
+ *   参数  = device_platform=iphone / aid=1128 / app_name=aweme / version_code=40.4.0 /
+ *           device_type=iPhone17,3 / os_version=27.0.1 / iid / device_id +
+ *           item_id / comment_id / cursor / count / item_type
+ *   **不需要 X-Gorgon 等任何签名**（只带登录 Cookie）
+ * 实测：`reply_comment_total` 为 4/2/1 的评论分别返回 4/2/1 条，`has_more`/`cursor` 正常。
+ *
+ * 为何不用 web 端 `/aweme/v1/web/comment/list/reply/`：那个在本机会话下恒为 200 + 0 字节
+ * （页面自己在 WKWebView 里发也一样；已穷尽 API 签名/票据/指纹自洽/参数/多作品验证）。
+ * 同理 App 端的主评论接口返回空 → 主评论继续走 web，只有回复走 App。
+ */
+const REPLY_UA = "Aweme/404017 CFNetwork/3896.100.1.2.1 Darwin/27.0.0"
+const REPLY_QUERY_BASE =
+  "device_platform=iphone&aid=1128&app_name=aweme&version_code=40.4.0&version_name=40.4.0" +
+  "&device_type=iPhone17%2C3&os_version=27.0.1&channel=App%20Store" +
+  "&iid=7683339722235938341&device_id=1923489864614387"
+
+async function fetchReplies(awemeId: string, commentId: string, cursor = 0): Promise<{ comments: CommentInfo[]; hasMore: boolean; cursor: number } | null> {
+  const cookie = (Storage.get<string>(KEY_COOKIE) || "").trim()
+  if (!cookie) return null
+  const qs =
+    REPLY_QUERY_BASE +
+    "&item_id=" + encodeURIComponent(awemeId) +
+    "&comment_id=" + encodeURIComponent(commentId) +
+    "&cursor=" + cursor + "&count=" + COMMENT_PAGE_SIZE + "&item_type=0"
+  try {
+    const res = await timeoutFetch(fetch(`https://api5-normal-c-lq.amemv.com/aweme/v1/comment/list/reply/?${qs}`, {
+      headers: { "User-Agent": REPLY_UA, Accept: "application/json", Cookie: cookie },
+    }), 12000)
+    if (!res.ok) return null
+    const text = await timeoutFetch(res.text(), 12000)
+    if (!text) return null
+    const j: any = safeJSONParse(text)
+    if (Number(j?.status_code) !== 0) return null
+    const comments = mapWebComments(Array.isArray(j?.comments) ? j.comments : [])
+    return {
+      comments,
+      hasMore: Number(j.has_more) === 1 && comments.length > 0,
+      cursor: Number(j.cursor) || cursor + comments.length,
+    }
+  } catch {
+    return null
+  }
+}
+
+/** 评论完整通道：网页接口（登录 Cookie + a_bogus）。失败返回 null，调用方保持 10 条。 */
+async function fetchCommentsFull(awemeId: string, cursor = 0): Promise<{ comments: CommentInfo[]; hasMore: boolean; cursor: number } | null> {
+  return await fetchCommentsViaWeb(awemeId, cursor)
+}
 
 /** 最近一次签名通道拿到的「作品总数」（aweme_count，含仅自己可见的作品） */
 let lastAwemeCount = 0
@@ -3351,7 +3567,6 @@ async function fetchUserProfile(secUid: string): Promise<Partial<SavedUser> | nu
       if (author?.unique_id) shortId = author.unique_id
     } catch {}
   }
-
 
 
   // 4. 尝试抖音官方用户资料 API（需要 Cookie）— 补充任何缺失字段
@@ -3609,9 +3824,6 @@ async function validateCookieString(cookie: string): Promise<{ valid: boolean; d
  * 所以：封面固定高 + 标题区固定高（顶部对齐）+ 卡片整体固定高。
  */
 const GRID_COVER_HEIGHT = 200
-const GRID_TITLE_HEIGHT = 34                                                      // 2 行 caption2 的高度
-const GRID_CARD_HEIGHT = GRID_COVER_HEIGHT + GRID_TITLE_HEIGHT + 5 + 6            // 封面 + 标题 + 间距 + 上下内边距
-const HISTORY_CARD_HEIGHT = GRID_COVER_HEIGHT + GRID_TITLE_HEIGHT + 17 + 10 + 6   // 再多一行日期 + 两个间距
 
 function copyShareUrl(video: VideoInfo) {
   try {
@@ -3621,25 +3833,18 @@ function copyShareUrl(video: VideoInfo) {
   try { HapticFeedback.selection() } catch { }
 }
 
-function VideoGridCard({ video, cardWidth, onOpen }: { video: VideoInfo; cardWidth: number; onOpen: () => void }) {
+function VideoGridCard({ video, cardWidth, onOpen, onMenu }: { video: VideoInfo; cardWidth: number; onOpen: () => void; onMenu: () => void }) {
   const coverWidth = cardWidth
-  const [menuShown, setMenuShown] = useState(false)
+  // 菜单不再挂在卡片上：每张卡自带一个 confirmationDialog = 每张卡多 5+ 个原生节点
+  // （message Text + 3 个 Button），一屏 20 张卡就是 100+ 个无用节点，
+  // 滚动与切页都要付这份钱。改成卡片只发信号，由页面统一弹一个。
+  // 长按后松手可能误触发 onTapGesture（Scripting 不区分长按/点击）→ 用 ref 挡住那次点击
+  const longPressJustFired = useRef(false)
   return (
     <VStack
       key={video.aweme_id}
       spacing={5}
       frame={{ width: cardWidth, alignment: "top" }}
-      confirmationDialog={{
-        title: "作品操作",
-        isPresented: menuShown,
-        onChanged: setMenuShown,
-        message: <Text>{video.desc || "选择要执行的操作"}</Text>,
-        actions: <VStack>
-          <Button title="复制链接" action={() => { copyShareUrl(video); setMenuShown(false) }} />
-          <Button title="打开作品" action={() => { setMenuShown(false); onOpen() }} />
-          <Button title="取消" role="cancel" action={() => setMenuShown(false)} />
-        </VStack>,
-      }}
       overlay={{
         alignment: "topTrailing",
         content: (
@@ -3660,8 +3865,11 @@ function VideoGridCard({ video, cardWidth, onOpen }: { video: VideoInfo; cardWid
           background="black"
           opacity={0.001}
           contentShape="rect"
-          onTapGesture={onOpen}
-          onLongPressGesture={{ minDuration: 500, perform: () => setMenuShown(true) }}
+          onTapGesture={() => {
+            if (longPressJustFired.current) { longPressJustFired.current = false; return }
+            onOpen()
+          }}
+          onLongPressGesture={{ minDuration: 500, perform: () => { longPressJustFired.current = true; onMenu() } }}
         />
       )}}>
         {video.cover ? <Image imageUrl={video.cover} resizable scaleToFill frame={{ width: coverWidth, height: GRID_COVER_HEIGHT }} clipped allowsHitTesting={false} overlay={{ alignment: "bottom", content: (
@@ -3697,7 +3905,7 @@ function VideoGridCard({ video, cardWidth, onOpen }: { video: VideoInfo; cardWid
         >
           {video.desc || " "}
         </Text>
-        <Button action={() => setMenuShown(true)}>
+        <Button action={onMenu}>
           <Image
             systemName="ellipsis"
             font="caption"
@@ -3718,12 +3926,6 @@ function GridSkeletonCard({ cardWidth }: { cardWidth: number }) {
       <VStack frame={{ width: Math.round(cardWidth * 0.75), height: 9 }} background="systemGray5" clipShape={{ type: "rect", cornerRadius: 4 }} />
     </VStack>
   )
-}
-
-function chunkItems<T>(items: T[], size: number): T[][] {
-  const rows: T[][] = []
-  for (let i = 0; i < items.length; i += size) rows.push(items.slice(i, i + size))
-  return rows
 }
 
 /**
@@ -3850,11 +4052,10 @@ const KEY_ICLOUD_ON = "douyin_icloud_on"
 const KEY_ICLOUD_LAST = "douyin_icloud_last"
 const SYNC_DIR = "JingHuaShuiYue"
 const SYNC_FILE = "sync.json"
-const SYNC_SCHEMA = 1
-const SYNC_HISTORY_MAX = 500
+const SYNC_SCHEMA = 2
 
 type SyncResult = "ok" | "disabled" | "nocloud" | "error"
-interface SyncStatus { at: number; result: SyncResult; users: number; history: number; detail?: string }
+interface SyncStatus { at: number; result: SyncResult; users: number; detail?: string }
 
 function icloudSyncOn(): boolean { return (Storage.get<string>(KEY_ICLOUD_ON) ?? "1") !== "0" }
 function setIcloudSyncOn(v: boolean) { try { Storage.set(KEY_ICLOUD_ON, v ? "1" : "0") } catch { } }
@@ -3869,7 +4070,6 @@ function loadSyncStatus(): SyncStatus | null {
       at: Number(o.at) || 0,
       result: o.result as SyncResult,
       users: Number(o.users) || 0,
-      history: Number(o.history) || 0,
       detail: typeof o.detail === "string" ? o.detail : undefined,
     }
   } catch { return null }
@@ -3916,38 +4116,24 @@ export function mergeSavedUserLists(local: SavedUser[], remote: SavedUser[]): Sa
   return Array.from(map.values()).sort((x, y) => (y.savedAt || 0) - (x.savedAt || 0))
 }
 
-/** 历史按 aweme_id 去重（保留更新的 viewed_at），按时间降序截断 */
-export function mergeHistoryLists(local: HistoryItem[], remote: HistoryItem[]): HistoryItem[] {
-  const map = new Map<string, HistoryItem>()
-  for (const h of local) if (h?.aweme_id) map.set(h.aweme_id, h)
-  for (const h of remote) {
-    if (!h?.aweme_id) continue
-    const cur = map.get(h.aweme_id)
-    if (!cur || (h.viewed_at || 0) > (cur.viewed_at || 0)) map.set(h.aweme_id, h)
-  }
-  return Array.from(map.values())
-    .sort((x, y) => (y.viewed_at || 0) - (x.viewed_at || 0))
-    .slice(0, SYNC_HISTORY_MAX)
-}
-
 /**
  * 双向合并一次：读云端 → 合并 → 写回本地 Storage → 写回云端。
  * 不调它会覆盖别的设备新增的条目；调了才能在两边都拿到并集。
- * 注：**不同步 Cookie、不同步当前用户**（各设备各自登录/各自选号）。
+ * 注：**不同步 Cookie、不同步当前用户**（各设备各自登录/各自选号）；
+ * schema 2 起**不再同步观看历史**（历史功能已移除），旧文件里的 history 字段忽略。
  */
 function syncWithCloud(): SyncStatus {
   if (!icloudSyncOn()) {
-    const s: SyncStatus = { at: Date.now(), result: "disabled", users: 0, history: 0 }
+    const s: SyncStatus = { at: Date.now(), result: "disabled", users: 0 }
     return s
   }
   if (!icloudReady()) {
-    const s: SyncStatus = { at: Date.now(), result: "nocloud", users: 0, history: 0, detail: "iCloud 未登录或未授权" }
+    const s: SyncStatus = { at: Date.now(), result: "nocloud", users: 0, detail: "iCloud 未登录或未授权" }
     saveSyncStatus(s)
     return s
   }
 
   const localUsers = loadSavedUsers()
-  const localHistory = loadHistory()
   let remote: any = null
   try {
     const f = syncFilePath()
@@ -3958,11 +4144,9 @@ function syncWithCloud(): SyncStatus {
   } catch { remote = null }
 
   const users = mergeSavedUserLists(localUsers, Array.isArray(remote?.users) ? remote.users : [])
-  const history = mergeHistoryLists(localHistory, Array.isArray(remote?.history) ? remote.history : [])
 
   try {
     Storage.set(KEY_SAVED_USERS, JSON.stringify(users))
-    saveHistory(history)
   } catch { }
 
   try {
@@ -3970,17 +4154,16 @@ function syncWithCloud(): SyncStatus {
       schema: SYNC_SCHEMA,
       updatedAt: Date.now(),
       users,
-      history,
     }))
   } catch (e: any) {
     const s: SyncStatus = {
-      at: Date.now(), result: "error", users: users.length, history: history.length,
+      at: Date.now(), result: "error", users: users.length,
       detail: String(e?.message || e).slice(0, 60),
     }
     saveSyncStatus(s)
     return s
   }
-  const s: SyncStatus = { at: Date.now(), result: "ok", users: users.length, history: history.length }
+  const s: SyncStatus = { at: Date.now(), result: "ok", users: users.length }
   saveSyncStatus(s)
   return s
 }
@@ -3996,10 +4179,45 @@ function scheduleCloudSync() {
   }, 2500)
 }
 
+// ─── 标签页激活总线 ───
+// 目的：切 Tab 时页面的 **JS 完全不重渲染**。
+// 旧写法给三个页面传 `isActive: boolean` → 切一次 Tab 就有两个页面的 props 变了，
+// 它们的 render body 全跑一遍，整棵 List / LazyVGrid 重新桥接给 SwiftUI——
+// 这就是「切 Tab 卡一下」的来源。激活只影响 effect（拉数据/刷新），不该影响渲染。
+let currentTabIndex = 0
+const tabActivationListeners = new Set<(index: number) => void>()
+
+/** 由 App 在 tabIndex 真的变了时调用（同号重按不广播，避免无意义重拉）*/function publishActiveTab(index: number) {
+  if (index === currentTabIndex) return
+  currentTabIndex = index
+  tabActivationListeners.forEach((fn) => { try { fn(index) } catch { } })
+}
+
+/**
+ * 页面激活钩子（不引起任何重渲染）。
+ * `tab === undefined` → 独立页 / 模态页：挂载即算激活，只跑一次。
+ * `tab` 为数字 → 注册到总线，只有轮到自己时才跑。
+ */
+function useActivation(tab: number | undefined, onActivate: () => void) {
+  // 用 ref 拿最新闭包：激活时要看到当前 state，而不是首次渲染时的快照
+  const cb = useRef(onActivate)
+  cb.current = onActivate
+  useEffect(() => {
+    if (tab === undefined) {
+      cb.current()
+      return
+    }
+    const fn = (i: number) => { if (i === tab) cb.current() }
+    tabActivationListeners.add(fn)
+    if (currentTabIndex === tab) cb.current()
+    return () => { tabActivationListeners.delete(fn) }
+  }, [tab])
+}
+
 // ─── 主页 ───
-export function HomeView({ dismissApp, isActive, homeTab }: { dismissApp?: () => void; isActive: boolean; homeTab?: boolean }) {
+export function HomeView({ dismissApp, tab, homeTab }: { dismissApp?: () => void; tab?: number; homeTab?: boolean }) {
   // 跑在 App 首页 Tab 里时（入口传 homeTab）：没有「关闭 App」这个概念，
-  // 顶栏改成放「历史 / 设置」入口（用户 2026-10-12 要求）。
+  // 顶栏改成放「收藏 / 设置」入口（用户 2026-10-12 要求；3.13 历史换收藏）。
   // 用显式 prop 而不是 Script.env：preview_ui 里 env 不是 home_screen，靠它判断没法验证。
   const inHomeTab = homeTab === true
   const gridCardWidth = getGridCardWidth()
@@ -4381,8 +4599,7 @@ export function HomeView({ dismissApp, isActive, homeTab }: { dismissApp?: () =>
     }
   }
 
-  useEffect(() => {
-    if (!isActive) return
+  useActivation(tab, () => {
     const activeUid = loadSecUid()
     if (activeUid !== secUid) {
       // 用户变了（在设置页或头像处切换）→ 自动刷新
@@ -4402,11 +4619,10 @@ export function HomeView({ dismissApp, isActive, homeTab }: { dismissApp?: () =>
       return
     }
     doLoadVideos(true, activeUid)
-  }, [isActive])
+  })
 
   // 历史数据被分享页“空作者”清空过 → 首页打开时补一次当前用户的昵称/头像
-  useEffect(() => {
-    if (!isActive) return
+  useActivation(tab, () => {
     const uid = loadSecUid()
     if (!uid) return
     const saved = loadSavedUsers().find((u) => u.id === uid)
@@ -4430,7 +4646,7 @@ export function HomeView({ dismissApp, isActive, homeTab }: { dismissApp?: () =>
         }
       }
     }).catch(() => { })
-  }, [isActive])
+  })
 
   // Home Tab 是常驻实例（切走/切回不会重建，改代码也不会热更新 → 长按 Home 图标 Reload）。
   // 这里只做两件真实有价值的事：
@@ -4464,6 +4680,31 @@ export function HomeView({ dismissApp, isActive, homeTab }: { dismissApp?: () =>
     doLoadVideos(true, uid)
   }
 
+  // 页面级作品菜单：整页只维护一个对话框，卡片只负责发信号。
+  // （卡片自管对话框会为每张卡多建 message/actions 节点，见 VideoGridCard 注释）
+  const [menu, setMenu] = useState<{ video: VideoInfo; index: number; list: VideoInfo[] } | null>(null)
+  const openMenu = useCallback((video: VideoInfo, index: number, list: VideoInfo[]) => {
+    setMenu({ video, index, list })
+  }, [])
+  const menuDialog = useMemo(() => {
+    const t = menu
+    // ⚠️ 必须**恒传一个对象**：传 undefined 会报 Failed to set "confirmationDialog", invalid arguments
+    // （与 TabView 的 sheet 不同）。用 isPresented 开关。
+    return {
+      title: "作品操作",
+      isPresented: t !== null,
+      onChanged: (shown: boolean) => { if (!shown) setMenu(null) },
+      message: <Text>{t ? (t.video.desc || "选择要执行的操作") : ""}</Text>,
+      actions: (
+        <VStack>
+          <Button title="复制链接" action={() => { if (t) copyShareUrl(t.video); setMenu(null) }} />
+          <Button title="打开作品" action={() => { setMenu(null); if (t) openVideo(t.video, t.index, t.list) }} />
+          <Button title="取消" role="cancel" action={() => setMenu(null)} />
+        </VStack>
+      ),
+    }
+  }, [menu])
+
   // 网格内容 memo：loading / error / 用户信息等状态变化时，不重建几百张卡片的虚拟树。
   // 并且用 LazyVGrid（原先是 VStack + 手写分行，会把成百条卡片一次性全部构建）。
   const gridContent = useMemo(() => (
@@ -4473,10 +4714,16 @@ export function HomeView({ dismissApp, isActive, homeTab }: { dismissApp?: () =>
       { size: gridCardWidth, spacing: 14 },
     ]} spacing={16}>
       {videos.map((v, i) => (
-        <VideoGridCard key={v.aweme_id} video={v} cardWidth={gridCardWidth} onOpen={() => openVideo(v, i, videos)} />
+        <VideoGridCard
+          key={v.aweme_id}
+          video={v}
+          cardWidth={gridCardWidth}
+          onOpen={() => openVideo(v, i, videos)}
+          onMenu={() => openMenu(v, i, videos)}
+        />
       ))}
     </LazyVGrid>
-  ), [videos, gridCardWidth])
+  ), [videos, gridCardWidth, openMenu])
 
   // ⚠️ 2026-10-17 真机实测：接口返回的条目数会少于 aweme_count（实测 4 vs 7）。
   // 差的那些是未公开作品（仅自己可见/朋友可见），服务端只对真实登录会话放出。
@@ -4494,6 +4741,9 @@ export function HomeView({ dismissApp, isActive, homeTab }: { dismissApp?: () =>
 
   return (
     <NavigationStack>
+      {/* ⚠️ confirmationDialog 不能挂在 List 上（真机实测：Failed to set "confirmationDialog", invalid arguments）
+          → 挂在包住 List 的 VStack 上；List 仍然铺满。 */}
+      <VStack confirmationDialog={menuDialog}>
       <List
         navigationTitle={userInfo.nickname || "抖音作品"}
         refreshable={async () => { await doLoadVideos(true) }}
@@ -4503,8 +4753,8 @@ export function HomeView({ dismissApp, isActive, homeTab }: { dismissApp?: () =>
             <HStack spacing={10}>
               {inHomeTab ? (
                 <Menu label={<Image systemName="ellipsis.circle" font="title3" />}>
-                  <Button title="历史记录" systemImage="clock" action={() => { Navigation.present(<HistoryView isActive={true} />) }} />
-                  <Button title="设置" systemImage="gear" action={() => { Navigation.present(<SettingsView isActive={true} onCookieChanged={() => { doLoadVideos(true) }} />) }} />
+                  <Button title="收藏" systemImage="heart" action={() => { Navigation.present(<FavoritesView />) }} />
+                  <Button title="设置" systemImage="gear" action={() => { Navigation.present(<SettingsView onCookieChanged={() => { doLoadVideos(true) }} />) }} />
                 </Menu>
               ) : null}
               {/* 刷新：图标按钮 */}
@@ -4632,151 +4882,102 @@ export function HomeView({ dismissApp, isActive, homeTab }: { dismissApp?: () =>
           </Section>
         )}
       </List>
+      </VStack>
     </NavigationStack>
   )
 }
 
-function HistoryItemCard({ item, idx, history, setHistory, cardWidth }: { item: HistoryItem; idx: number; history: HistoryItem[]; setHistory: (h: HistoryItem[]) => void; cardWidth: number }) {
-  const coverWidth = cardWidth
-  const [confirmDelete, setConfirmDelete] = useState(false)
-  // 日期格式化只算一次（原先每次重渲染都 new Date + 国际化格式化）
-  const viewedDate = useMemo(() => new Date(item.viewed_at).toLocaleDateString("zh-CN"), [item.viewed_at])
-  const onPlay = () => openVideo(item, idx, history)
-  const onDelete = () => { const u = history.filter((h) => h.aweme_id !== item.aweme_id); saveHistory(u); setHistory(u); setConfirmDelete(false) }
-  return (
-    <VStack spacing={5} frame={{ width: cardWidth, alignment: "top" }} confirmationDialog={{
-      title: "删除这条历史？",
-      isPresented: confirmDelete,
-      onChanged: setConfirmDelete,
-      message: <Text>删除后不会影响作品本身。</Text>,
-      actions: <VStack>
-        <Button title="删除" role="destructive" action={onDelete} />
-        <Button title="取消" role="cancel" action={() => setConfirmDelete(false)} />
-      </VStack>,
-    }}>
-      <VStack frame={{ width: coverWidth, height: GRID_COVER_HEIGHT }} background="systemGray5" clipShape={{ type: "rect", cornerRadius: 8 }} clipped overlay={{ alignment: "center", content: (
-        <VStack frame={{ width: coverWidth, height: GRID_COVER_HEIGHT }}>
-          <VStack frame={{ width: coverWidth, height: GRID_COVER_HEIGHT }} background="black" opacity={0.001} onTapGesture={onPlay} />
-
-        </VStack>
-      )}}>
-        {item.cover ? (
-          <Image imageUrl={item.cover} resizable scaleToFill frame={{ width: coverWidth, height: GRID_COVER_HEIGHT }} clipped allowsHitTesting={false} />
-        ) : (
-          <VStack frame={{ width: coverWidth, height: GRID_COVER_HEIGHT }} alignment="center" allowsHitTesting={false}><Image systemName="play.rectangle" font="largeTitle" foregroundStyle="tertiaryLabel" /></VStack>
-        )}
-      </VStack>
-      <Text font="caption" foregroundStyle="secondaryLabel" lineLimit={1} frame={{ width: coverWidth, alignment: "leading" }}>{item.desc || " "}</Text>
-      <HStack spacing={4} frame={{ width: coverWidth }}>
-        <Text font="caption2" foregroundStyle="tertiaryLabel">{viewedDate}</Text>
-        <Spacer />
-        <Button action={() => setConfirmDelete(true)}>
-          <Image systemName="ellipsis" font="caption" foregroundStyle="tertiaryLabel" padding={4} contentShape="rect" />
-        </Button>
-      </HStack>
-    </VStack>
-  )
-}
-
-// ─── 历史 ───
-export function HistoryView({ dismissApp, isActive }: { dismissApp?: () => void; isActive: boolean }) {
+// ─── 收藏 ───
+// 数据源就是上面的 douyin_favorites（存整条 VideoInfo + fav_at），
+// 所以卡片直接复用作品页的 VideoGridCard；本页只负责排序、菜单和取消收藏。
+export function FavoritesView({ dismissApp, tab }: { dismissApp?: () => void; tab?: number }) {
   const gridCardWidth = getGridCardWidth()
-  const [history, setHistory] = useState<HistoryItem[]>(() => loadHistory())
-  useEffect(() => {
-    if (!isActive) return
-    const h = loadHistory()
-    setHistory(h)
-  }, [isActive])
+  const [favs, setFavs] = useState<FavItem[]>(() => loadFavorites())
+  // 取消收藏要用最新列表，但 setState updater 里不能写 Storage（updater 必须纯）→ ref 镜像
+  const favsRef = useRef(favs)
+  favsRef.current = favs
+  useActivation(tab, () => { setFavs(loadFavorites()) })
 
-  // 网格内容 memo：避免无关状态变化重建整页卡片
-  const [kindFilter, setKindFilter] = useState<"all" | "video" | "image">("all")
-
-  const gridContent = useMemo(() => {
-    const dayLabel = (t: number) => {
-      const d = new Date(t)
-      const now = new Date()
-      const startOf = (x: Date) => new Date(x.getFullYear(), x.getMonth(), x.getDate()).getTime()
-      const diff = Math.round((startOf(now) - startOf(d)) / 86400000)
-      if (diff <= 0) return "今天"
-      if (diff === 1) return "昨天"
-      if (diff < 7) return `${diff} 天前`
-      return `${d.getFullYear()}/${d.getMonth() + 1}/${d.getDate()}`
+  // 整页只有一个作品菜单（卡片只发信号）
+  const [menu, setMenu] = useState<{ item: FavItem; index: number } | null>(null)
+  const openMenu = useCallback((item: FavItem, index: number) => { setMenu({ item, index }) }, [])
+  // 从收藏页进播放页后可能刚取消/新增了收藏 → 回来重读一次，避免列表显示旧状态
+  const openAndRefresh = useCallback(async (item: FavItem, index: number) => {
+    await openVideo(item, index, favsRef.current)
+    setFavs(loadFavorites())
+  }, [])
+  const menuDialog = useMemo(() => {
+    const t = menu
+    // ⚠️ 恒传对象（undefined 会报 Failed to set "confirmationDialog", invalid arguments）
+    return {
+      title: "收藏操作",
+      isPresented: t !== null,
+      onChanged: (shown: boolean) => { if (!shown) setMenu(null) },
+      message: <Text>{t ? (t.item.desc || "选择要执行的操作") : ""}</Text>,
+      actions: (
+        <VStack>
+          <Button title="复制链接" action={() => { if (t) copyShareUrl(t.item); setMenu(null) }} />
+          <Button title="打开作品" action={() => { setMenu(null); if (t) void openAndRefresh(t.item, t.index) }} />
+          <Button title="取消收藏" role="destructive" action={() => {
+            if (!t) { setMenu(null); return }
+            removeFavorite(t.item.aweme_id)
+            setFavs(loadFavorites())
+            setMenu(null)
+          }} />
+          <Button title="取消" role="cancel" action={() => setMenu(null)} />
+        </VStack>
+      ),
     }
-    const shown = history.filter((h) =>
-      kindFilter === "all" ? true : kindFilter === "image" ? h.images.length > 0 : h.images.length === 0
-    )
-    const groups: { label: string; entries: { item: HistoryItem; idx: number }[] }[] = []
-    shown.forEach((item) => {
-      const idx = history.indexOf(item)
-      const label = dayLabel(item.viewed_at)
-      const last = groups[groups.length - 1]
-      if (last && last.label === label) last.entries.push({ item, idx })
-      else groups.push({ label, entries: [{ item, idx }] })
-    })
-    const columns = [
+  }, [menu])
+
+  const gridContent = useMemo(() => (
+    <LazyVGrid columns={[
       { size: gridCardWidth, spacing: 14 },
       { size: gridCardWidth, spacing: 14 },
       { size: gridCardWidth, spacing: 14 },
-    ]
-    return (
-      <VStack spacing={16} frame={{ maxWidth: "infinity" }}>
-        <HStack spacing={8} frame={{ maxWidth: "infinity" }}>
-          {([["all", "全部"], ["video", "视频"], ["image", "图文"]] as const).map(([key, label]) => (
-            <Button key={key} action={() => setKindFilter(key)}>
-              <Text
-                font="footnote"
-                foregroundStyle={kindFilter === key ? "white" : "secondaryLabel"}
-                padding={{ horizontal: 12, vertical: 5 }}
-                background={kindFilter === key ? "systemBlue" : "secondarySystemBackground"}
-                clipShape={{ type: "capsule", style: "continuous" }}
-                contentShape="rect"
-              >{label}</Text>
-            </Button>
-          ))}
-          <Spacer />
-          <Text font="caption2" foregroundStyle="tertiaryLabel">{shown.length} 条</Text>
-        </HStack>
-        {groups.map((g) => (
-          <VStack key={g.label} spacing={10} frame={{ maxWidth: "infinity" }}>
-            <Text font="footnote" bold foregroundStyle="secondaryLabel" frame={{ maxWidth: "infinity", alignment: "leading" }}>{g.label}</Text>
-            <LazyVGrid columns={columns} spacing={16}>
-              {g.entries.map(({ item, idx }) => (
-                <HistoryItemCard key={item.aweme_id} item={item} idx={idx} history={history} setHistory={setHistory} cardWidth={gridCardWidth} />
-              ))}
-            </LazyVGrid>
-          </VStack>
-        ))}
-      </VStack>
-    )
-  }, [history, gridCardWidth, kindFilter])
+    ]} spacing={16}>
+      {favs.map((v, i) => (
+        <VideoGridCard
+          key={v.aweme_id}
+          video={v}
+          cardWidth={gridCardWidth}
+          onOpen={() => { void openAndRefresh(v, i) }}
+          onMenu={() => openMenu(v, i)}
+        />
+      ))}
+    </LazyVGrid>
+  ), [favs, gridCardWidth, openMenu, openAndRefresh])
 
   return (
     <NavigationStack>
+      <VStack confirmationDialog={menuDialog}>
       <List
-        navigationTitle="观看历史"
+        navigationTitle="收藏"
         toolbar={{
           topBarLeading: dismissApp ? <Button title="关闭" action={() => dismissApp?.()} /> : undefined,
-          topBarTrailing: history.length > 0 ? (
-            <Button title="清空" action={() => { saveHistory([]); setHistory([]) }} />
+          topBarTrailing: favs.length > 0 ? (
+            <Button title="清空" action={() => { clearFavorites(); setFavs([]) }} />
           ) : undefined,
         }}
       >
-        {history.length === 0 ? (
+        {favs.length === 0 ? (
           <Section>
             <VStack frame={{ maxWidth: "infinity", height: 300 }} alignment="center" spacing={12}>
-              <Image systemName="clock.badge.questionmark" font="largeTitle" foregroundStyle="tertiaryLabel" />
-              <Text font="title3" bold foregroundStyle="secondaryLabel">暂无观看历史</Text>
-              <Text font="callout" foregroundStyle="tertiaryLabel">在主页点击任意作品后自动记录</Text>
+              <Image systemName="heart.slash" font="largeTitle" foregroundStyle="tertiaryLabel" />
+              <Text font="title3" bold foregroundStyle="secondaryLabel">还没有收藏</Text>
+              <Text font="callout" foregroundStyle="tertiaryLabel">在播放页点心形按钮把作品收藏到这里</Text>
             </VStack>
           </Section>
         ) : (
           <Section>
-            <VStack padding={{ horizontal: 12 }}>
+            <VStack padding={{ horizontal: 12 }} spacing={12}>
+              <Text font="caption" foregroundStyle="tertiaryLabel" frame={{ maxWidth: "infinity", alignment: "leading" }}>共 {favs.length} 条 · 按收藏时间排序</Text>
               {gridContent}
             </VStack>
           </Section>
         )}
       </List>
+      </VStack>
     </NavigationStack>
   )
 }
@@ -4811,7 +5012,7 @@ function CacheClearRow({ stat, message, clearing, onClear }: {
   )
 }
 
-export function SettingsView({ isActive, onCookieChanged }: { isActive: boolean; onCookieChanged?: () => void }) {  const [inputValue, setInputValue] = useState("")
+export function SettingsView({ tab, onCookieChanged }: { tab?: number; onCookieChanged?: () => void }) {  const [inputValue, setInputValue] = useState("")
   const [cookieValue, setCookieValue] = useState("")
   const [saving, setSaving] = useState(false)
   const [status, setStatus] = useState<{ type: string; text: string }>({ type: "", text: "" })
@@ -4846,9 +5047,9 @@ export function SettingsView({ isActive, onCookieChanged }: { isActive: boolean;
   const syncDetail = !cloudReady
     ? "在系统设置里登录 iCloud 并允许 Scripting 使用"
     : !syncOn
-      ? "打开后会把已保存用户与观看历史合并到 iCloud"
+      ? "打开后会把已保存的用户合并到 iCloud"
       : syncStat?.result === "ok"
-        ? `${syncStat.users} 个用户 / ${syncStat.history} 条历史 · ${new Date(syncStat.at).toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit" })}`
+        ? `${syncStat.users} 个用户 · ${new Date(syncStat.at).toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit" })}`
         : syncStat?.result === "error"
           ? (syncStat.detail || "读写 iCloud 文件失败")
           : "打开设置页会自动同步一次"
@@ -4937,16 +5138,21 @@ export function SettingsView({ isActive, onCookieChanged }: { isActive: boolean;
     })()
   }
 
-  useEffect(() => {
-    if (!isActive) return
-    // 每次打开设置页：先与 iCloud 双向合并一次，再刷新界面
-    if (icloudSyncOn()) {
-      try { setSyncStat(syncWithCloud()) } catch { }
-    }
-    refreshSavedUsers()
-    // 顺带刷新缓存占用（扫盘放在 effect 里，不在 render 里做）
-    setCacheStat(videoCacheStats())
-  }, [isActive])
+  useActivation(tab, () => {
+    // ⚠️ 这一段全是**同步 I/O**：iCloud 文件读写（iCloud 文档没下载完时可能几百 ms～秒级）+ 扫缓存目录。
+    // 旧写法在「切到设置页」的那一帧就同步跑，直接把 Tab 切换动画卡住 →
+    // 现在推迟到切换完成后（150ms），并给自动同步加 5 分钟节流；手动同步按钮不受影响。
+    setTimeout(() => {
+      try {
+        const last = loadSyncStatus()?.at || 0
+        if (icloudSyncOn() && Date.now() - last > 5 * 60 * 1000) {
+          setSyncStat(syncWithCloud())
+        }
+      } catch { }
+      refreshSavedUsers()
+      setCacheStat(videoCacheStats())
+    }, 150)
+  })
 
   // 检查 Cookie 状态
   useEffect(() => {
@@ -5199,7 +5405,7 @@ export function SettingsView({ isActive, onCookieChanged }: { isActive: boolean;
           ) : (
             <VStack spacing={12} frame={{ maxWidth: "infinity" }}>
               <Toggle
-                title="同步已保存用户与观看历史"
+                title="同步已保存的用户"
                 systemImage="icloud"
                 value={syncOn}
                 onChanged={(v: boolean) => {
@@ -5310,6 +5516,125 @@ export function SettingsView({ isActive, onCookieChanged }: { isActive: boolean;
 
 // ─── 版本更新说明（新版本首次打开时以底部 Sheet 展示） ───
 const UPDATE_NOTES: { version: string; date: string; items: string[] }[] = [
+  {
+    version: "3.13.10",
+    date: "2026-11-29",
+    items: [
+      "修复：评论图片在某些返回形态下丢失（url_list 直接为数组时）",
+      "优化：缩略图用小图、原图只用于预览与保存，不再整张占内存",
+      "优化：图片缓存限 64 张小图，加载失败 60 秒内不重复请求",
+    ],
+  },
+  {
+    version: "3.13.9",
+    date: "2026-11-29",
+    items: [
+      "新增：评论里的 [表情] 显示为真图片（内置 214 个抖音表情映射）",
+      "新增：评论图片可点击全屏预览，并可保存无水印原图到相册",
+      "优化：网络图统一走 UIImage 缓存，不再出现空白占位不加载",
+    ],
+  },
+  {
+    version: "3.13.8",
+    date: "2026-11-29",
+    items: [
+      "新增：楼中楼真正可用——改走 App 端免签通道（api5 + Aweme UA + 登录 Cookie）",
+      "修复：回复条数不对、展开为空的问题（实测与服务端计数一致）",
+      "优化：取不到回复时显示「暂无回复」并支持重新展开",
+    ],
+  },
+  {
+    version: "3.13.7",
+    date: "2026-11-29",
+    items: [
+      "新增：抖音风控票据 bd-ticket-guard 纯算法实现（页面材料 + HMAC 验签头）",
+      "优化：楼中楼请求按页面真实参数复刻（www-hj / webid / uid / cut_version）",
+      "修复：楼中楼同一作品只请求一次，不再重复空等",
+    ],
+  },
+  {
+    version: "3.13.6",
+    date: "2026-11-29",
+    items: [
+      "修复：楼中楼展开后白等，现在同一个作品只试一次，拿不到立即给结果",
+      "优化：回复文案改为如实说明「抖音网页端不下发这些回复」",
+    ],
+  },
+  {
+    version: "3.13.5",
+    date: "2026-11-29",
+    items: [
+      "新增：评论支持展开楼中楼（展开 N 条回复、缩进展示、可加载更多）",
+      "优化：回复拿不到时明确提示「服务端未提供回复内容」，不再点了没反应",
+    ],
+  },
+  {
+    version: "3.13.4",
+    date: "2026-11-29",
+    items: [
+      "新增：登录后评论可加载全部（单页 20 条，可翻页）",
+      "修复：评论只显示 10 条、「加载更多」重复拉同一批",
+      "优化：完整评论拿不到时自动退回热门 10 条，不阻塞面板",
+    ],
+  },
+  {
+    version: "3.13.3",
+    date: "2026-11-29",
+    items: [
+      "新增：登录状态下评论改走签名通道，可加载全部评论并翻页",
+      "修复：评论面板「加载更多」会重复拉同一批（免签接口 cursor 无效）",
+      "优化：评论全部在脚本内加载，不再跳转外部",
+    ],
+  },
+  {
+    version: "3.13.2",
+    date: "2026-11-29",
+    items: [
+      "优化：删除旧分享面板链路（shareVideo / ShareProgressView / ExportStepIndicator）",
+      "优化：删除未被调用的 WebView 取列表兜底 fetchViaWebView",
+    ],
+  },
+  {
+    version: "3.13.1",
+    date: "2026-11-29",
+    items: [
+      "优化：清理无用代码与遗留测试文件",
+      "优化：注释与文档同步到收藏页现状",
+    ],
+  },
+  {
+    version: "3.13",
+    date: "2026-11-29",
+    items: [
+      "新增：历史页改为收藏页，收藏的作品直接显示成卡片",
+      "优化：收藏改为保存整条作品，封面与标题不用再请求",
+      "优化：不再记录观看历史，iCloud 只同步已保存的用户",
+    ],
+  },
+  {
+    version: "3.12",
+    date: "2026-11-29",
+    items: [
+      "优化：切 Tab 不再重建页面，只走原生切换",
+      "优化：卡片自带的操作菜单改为整页一个对话框，每屏少上百个节点",
+      "优化：设置页的 iCloud 同步与扫盘延后执行并加节流，不再卡住切换动画",
+      "优化：历史页分组下标改为一次遍历，不再 O(n²)",
+    ],
+  },
+  {
+    version: "3.11",
+    date: "2026-11-17",
+    items: [
+      "修复：长按菜单在列表里命中整页，回退为卡片自管菜单，并修复长按松手误触发打开",
+    ],
+  },
+  {
+    version: "3.10",
+    date: "2026-11-17",
+    items: [
+      "修复：作品页/历史页长按菜单改用系统 contextMenu，位置跟随按压点、不再无限乱跳",
+    ],
+  },
   {
     version: "3.9",
     date: "2026-11-15",
@@ -6046,7 +6371,7 @@ function UpdateNotesView({ notes, isFirstRun, onClose }: {
       </VStack>
       {isFirstRun ? (
         <Text font={15} lineSpacing={4} foregroundStyle="secondaryLabel">
-          查看作品、收藏与历史；解析无水印视频、图文与动图，保存到相册或分享给朋友。
+          查看作品与收藏；解析无水印视频、图文与动图，保存到相册或分享给朋友。
         </Text>
       ) : null}
       <VStack alignment="leading" spacing={10}>
@@ -6087,16 +6412,16 @@ export function App() {
     setUpdateNotes(null)
   }
 
-  // 页面元素做 memo：切 tab 时只重建 isActive 变了的那个页面，
-  // 其余页面拿到的是同一个元素引用，SwiftUI 不会重建（避免切 tab 卡顿）。
+  // 页面元素**只建一次**：不依赖 active 状态 → 切 Tab 时三个元素引用都不变，
+  // SwiftUI 只做原生 Tab 切换，不会重建任何页面树；激活逻辑走激活总线（useActivation）。
   const dismissApp = useCallback(() => { dismiss() }, [dismiss])
-  const handleTabIndexChanged = useCallback((index: number) => { setTabIndex(index) }, [])
-  const homeActive = tabIndex === 0
-  const historyActive = tabIndex === 1
-  const settingsActive = tabIndex === 2
-  const homePage = useMemo(() => <HomeView dismissApp={dismissApp} isActive={homeActive} />, [dismissApp, homeActive])
-  const historyPage = useMemo(() => <HistoryView dismissApp={dismissApp} isActive={historyActive} />, [dismissApp, historyActive])
-  const settingsPage = useMemo(() => <SettingsView isActive={settingsActive} />, [settingsActive])
+  const handleTabIndexChanged = useCallback((index: number) => {
+    publishActiveTab(index)
+    setTabIndex(index)
+  }, [])
+  const homePage = useMemo(() => <HomeView dismissApp={dismissApp} tab={0} />, [dismissApp])
+  const favPage = useMemo(() => <FavoritesView dismissApp={dismissApp} tab={1} />, [dismissApp])
+  const settingsPage = useMemo(() => <SettingsView tab={2} />, [])
 
   return (
     <TabView
@@ -6111,8 +6436,8 @@ export function App() {
       <Tab title="作品" systemImage="rectangle.grid.2x2" value={0}>
         {homePage}
       </Tab>
-      <Tab title="历史" systemImage="clock" value={1}>
-        {historyPage}
+      <Tab title="收藏" systemImage="heart" value={1}>
+        {favPage}
       </Tab>
       <Tab title="设置" systemImage="gear" value={2}>
         {settingsPage}

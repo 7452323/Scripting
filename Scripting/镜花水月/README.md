@@ -2,7 +2,7 @@
 
 ## 用途
 
-抖音作品浏览器，支持查看用户作品、收藏和历史，解析无水印视频、图文与动图，并提供下载、保存和分享。
+抖音作品浏览器，支持查看用户作品与收藏，解析无水印视频、图文与动图，并提供下载、保存和分享。
 
 ## 首次使用
 
@@ -19,13 +19,113 @@
 
 | 文件 | 作用 |
 |---|---|
-| `shared.tsx` | **全部业务代码**（`HomeView`/`HistoryView`/`SettingsView`/`App`、接口、选档与编码嗅探、下载…）。**无顶层副作用**，两个入口共用 |
+| `shared.tsx` | **全部业务代码**（`HomeView`/`FavoritesView`/`SettingsView`/`App`、接口、选档与编码嗅探、下载…）。**无顶层副作用**，两个入口共用 |
 | `index.tsx` | 独立运行入口：`Navigation.present(<App/>)` → 关闭后 `Script.exit()` |
-| `home_screen_default_ui.tsx` | App 首页 Home Tab 入口：**直接渲染作品页**（历史 / 设置 在作品页顶栏） |
+| `home_screen_default_ui.tsx` | App 首页 Home Tab 入口：**直接渲染作品页**（收藏 / 设置 在作品页顶栏） |
 
 ⚠️ `index.tsx` 顶层有 `Navigation.present` + `Script.exit` 副作用——**任何文件都不要 `import ... from "./index"`**（会直接弹窗并退出实例；首页会变成「无法渲染此视图」）。要从首页入口取组件，就 `import ... from "./shared"`。
 
 ## 版本更新
+
+### 3.13.10（2026-11-29，全量审查）
+
+- **修复**：`commentImages` 在 `image_list[i].url_list` **直接是数组**的形态下会丢图（`pick` 只看了 `o.url_list`）；已兼容对象与数组两种形态。单元用例从报错 → **13/13 全过**。
+- **优化**：缩略图用 `thumb_url → medium_url → crop_url`，**原图只用于预览与保存**（之前缩略图直接拿 1156×1466 原图，解码后 ≈6.8MB/张）。
+- **优化**：`loadRemoteImage` 缓存上限 **64 张且只缓存宽≤600 的小图**；加载失败记入 60s 冷却，不会每渲染一次就重发请求。
+- **清理**：删除只写不读的死变量 `webCommentOk`。
+
+审查覆盖：静态扫描 208 个顶层声明（**0 死代码**）、3 个 import、13 条纯逻辑用例（`splitRich` / `layoutRich` / `commentImages`）+ 类型诊断 0 错 + 双入口 preview 正常。
+
+### 3.13.9（2026-11-29）
+
+- **新增**：评论里的 `[表情]` 显示为**真图片**。内置 `emoji.ts`（214 个抖音表情名→签名 URL，来源 `cv-cat/catbus`，有效期到 2036），图片实测 `200 / image/webp`，**不需要 cookie 或 referer**。
+- **新增**：评论图片（`image_list[].origin_url.url_list[0]`，1156×1466 等原图，**本身无水印**）可点击全屏预览，预览页可「保存」到相册。
+- **优化**：网络图统一走 `fetch → UIImage.fromData`（带内存缓存 + 并发去重）；`Image imageUrl` 实测不出图（截图全空），不能再用。
+
+> 两个必须记住的实现约束：
+> 1. **`Text` 不能内联 `Image`**（类型只接受 string/number/boolean）→ 表情只能「按 token 分行 + HStack 混排」（汉字 1 单位 / ASCII 0.55 / 表情 1.25，每行 21 单位）。
+> 2. **`preview_ui --screenshot` 只拍第一帧**，异步加载的图片永遠拍不到；验证要改成「加载结果写文件」（实测 `emoji 96x96 / 108x96 / comment 1156x1466` 全部成功）。
+
+### 3.13.8（2026-11-29）
+
+- **新增**：楼中楼（回复）真正可用了，改走 **App 端免签通道**：
+  ```
+  GET https://api5-normal-c-lq.amemv.com/aweme/v1/comment/list/reply/
+    ?device_platform=iphone&aid=1128&app_name=aweme&version_code=40.4.0&version_name=40.4.0
+    &device_type=iPhone17%2C3&os_version=27.0.1&channel=App%20Store
+    &iid=7683339722235938341&device_id=1923489864614387
+    &item_id=<作品id>&comment_id=<评论cid>&cursor=0&count=20&item_type=0
+  Headers: User-Agent: Aweme/404017 CFNetwork/3896.100.1.2.1 Darwin/27.0.0
+           Cookie: <登录 cookie>
+  ```
+  **不需要 X-Gorgon/X-Argus/X-Ladon 等任何签名**。实测：`reply_comment_total` 为 4 / 2 / 1 的三条评论，分别返回 **4 / 2 / 1** 条回复（`status_code=0`，`has_more`/`cursor` 正常），单页 31KB。
+- **修复**：楼中楼展开为空。
+- **优化**：取不到回复时显示「暂无回复」，并允许重新展开重试。
+
+> 为何主评论与回复要走两条不同的路：web 端主评论 `/aweme/v1/web/comment/list/` 正常（64KB / 20 条 / 可翻页），但它和 web 端 reply 接口在本机会话下 **reply 恒为 200 + 0 字节**（页面自己在 WKWebView 里发也一样，已穷尽签名、票据、指纹自洽、参数、多作品）；而 App 端恰好相反——主评论为空、**子评论正常**。所以：评论走 web，回复走 App。
+
+### 3.13.7（2026-11-29）
+
+- **新增**：`ticketguard.ts` —— 抖音风控票据 `bd-ticket-guard-client-data` 的纯算法实现：材料取页面 localStorage 的 `security-sdk/*`（`ticket` / `ts_sign` / `ecdh_key` / 公钥），`req_sign = base64(HMAC-SHA256(key, "ticket=…&path=…&timestamp=…"))`，一键产出六个请求头。已自检：6 个头发齐、payload 为 `ts_sign / req_content / req_sign / timestamp`。
+- **优化**：楼中楼请求改为完全照页面真实请求复刻（host `www-hj.douyin.com`、`item_id/comment_id/cut_version=1/pc_libra_divert=Mac/support_h265=0/support_dash=0`，有票据材料时带六件套）。
+- **修复**：楼中楼同一作品只请求一次，不再重复空等。
+
+> 本轮补充证据（2026-11-29）：从 WebView 里抓到页面真实 reply URL（含 `webid` / `uid` / 真 `msToken` / `a_bogus`）→ **页面自己发出的请求也是 `200 + 0 字节`** → 把那条 URL 原样重放（一字不改）仍为 `200 + 0` → 加票据头、`count=20` 全部为空。同时 `/aweme/v1/web/user/profile/self/` 返回 21KB，证明 cookie 登录态有效。⇒ 排除签名、参数、票据、登录态；剩余差异只能是环境层（浏览器指纹 / 出口）。算法链路已完整保留，环境一日放开即自动生效。
+
+### 3.13.6（2026-11-29）
+
+- **修复**：楼中楼展开后白等——同一个作品只请求一次，拿不到立即给结果（按作品记住，不重复试）。
+- **优化**：回复文案改为如实说明「抖音网页端不下发这些回复」，不再让人以为是网络问题。
+
+> 楼中楼取证结论（2026-11-29，可复现）：`/aweme/v1/web/comment/list/reply/` 在本机会话下恒为 **200 + 0 字节**。已排除：web 签名（`a_bogus` + `x-secsdk-web-signature` + 完整浏览器头）、纯 `a_bogus`、无签名、POST（403）、`/reply/v2/`（404）、iesdouyin v2（sc=1）、App 协议 + X-Gorgon（0 字节）、参数矩阵（`item_id`/`aweme_id`/`count` 10·20·50/`item_type` 0·1/`cursor` 空/`www-hj` 域名）、补 `ttwid`、换成 `reply_comment_total=148` 的真实 cid。**决定性证据**：注入 69 条完整 Cookie（含页面新签发的 `bd-ticket-guard-*`）后让页面自己点「展开 N 条回复」，页面发出的 XHR 全部 200 + 0 字节；主评论列表 `reply_comment` 恒为 null、`reply_id` 恒为 0。
+
+### 3.13.5（2026-11-29）
+
+- **新增**：评论支持展开楼中楼——有回复的评论显示「展开 N 条回复」，展开后缩进展示回复（昵称/正文/时间/IP/赞）并支持「加载更多回复」。
+- **优化**：回复拿不到时明确提示「服务端未提供回复内容」，不再点了没反应；请求结果按评论缓存，不重复拉。
+
+### 3.13.4（2026-11-29）
+
+- **新增**：评论可加载全部——登录 Cookie + `a_bogus` 的网页接口（`douyin.com/aweme/v1/web/comment/list/`），单页 20 条、`has_more`/`cursor` 真分页（实测 total 4026）。
+- **修复**：评论只显示 10 条、「加载更多」重复拉同一批（免签 v2 的 cursor 无效）。
+- **优化**：拿不到完整评论时自动退回热门 10 条，不阻塞面板；不再有“去抖音”之类的跳转。
+
+### 3.13.3（2026-11-29）
+
+- **新增**：登录状态下评论改走签名通道（与作品列表同一条路：App 端 `/aweme/v1/comment/list/` + X-Gorgon 全套 + 你的 Cookie），可加载全部评论并翻页。
+- **修复**：评论面板「加载更多」会重复拉同一批（免签 v2 接口的 cursor 实际无效）。
+- **优化**：评论全部在脚本内加载，不跳转外部 App。
+
+### 3.13.2（2026-11-29）
+
+- **优化**：删除旧分享面板链路（`shareVideo` / `ShareProgressView` / `ExportStepIndicator` / `EXPORT_STEPS`，约 250 行）。分享走「复制链接」，下载走内联百分比进度，这两条路径不受影响。
+- **优化**：删除未被调用的 WebView 取列表兜底 `fetchViaWebView`（59 行）。免签取列表仍走 `fetchUserPostsViaSharePage`，签名仍走 pysign。
+
+### 3.13.1（2026-11-29）
+
+- **优化**：清理无用代码（未用 import / 常量 / `chunkItems` / `saveFavorites`）与遗留测试文件 `test_min.tsx`。
+- **优化**：注释与文档同步到收藏页现状（入口注释、README 文件结构表）。
+
+### 3.13（2026-11-29）
+
+- **新增**：历史页改为收藏页，收藏的作品直接以卡片展示（按收藏时间排序、可搜索式浏览、支持取消收藏）。
+- **优化**：收藏改为保存整条作品（不再只存 id），封面/标题/时长不用二次请求。
+- **优化**：不再记录观看历史；iCloud 只同步已保存的用户（sync schema 2，旧文件里的 history 字段忽略）。
+
+### 3.12（2026-11-29）
+
+- **优化**：切 Tab 不再重建页面（改用激活总线，页面元素引用不再变化），只走原生切换。
+- **优化**：卡片自带的操作菜单改为整页一个对话框，每屏少上百个节点。
+- **优化**：设置页进入时的 iCloud 同步与扫盘延后执行并加节流，不再卡住切换动画。
+- **优化**：历史页分组下标从 O(n²) 改为一次遍历。
+
+### 3.11（2026-11-17）
+
+- **修复**：长按菜单在列表里命中整页，回退为卡片自管菜单，并修复长按松手误触发打开。
+
+### 3.10（2026-11-17）
+
+- **修复**：作品页/历史页长按菜单改用系统 contextMenu，位置跟随按压点、不再无限乱跳。
 
 ### 3.9（2026-11-15）
 

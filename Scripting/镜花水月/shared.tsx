@@ -20,7 +20,7 @@ const KEY_DEVICE_ID = "douyin_device_id"
 const KEY_INSTALL_ID = "douyin_install_id"
 const KEY_DEVICE_EXTRA = "douyin_device_extra"
 const KEY_SEEN_VERSION = "seen_version"
-const SCRIPT_VERSION = "3.13.10"
+const SCRIPT_VERSION = "3.13.11"
 
 // 运行时全局对象
 declare const screen: { width: number; height: number; scale: number } | undefined
@@ -3421,11 +3421,27 @@ async function fetchCommentsViaWeb(awemeId: string, cursor = 0): Promise<{ comme
  * 同理 App 端的主评论接口返回空 → 主评论继续走 web，只有回复走 App。
  */
 const REPLY_UA = "Aweme/404017 CFNetwork/3896.100.1.2.1 Darwin/27.0.0"
+
+/**
+ * ⚠️ App 端 reply 会校验设备号与登录会话是否配套：
+ *   iid/device_id 随机或为空 → **96 字节空包 + status_code=-99999**（看着就像「没有回复」）
+ * 实测同一 cookie 下：
+ *   `7683339722235938341` / `1923489864614387` → 200 / 31KB / 9 条 / sc=0
+ *   随机 16/19 位 → 96B / sc=-99999；两个都空 → 同样 -99999
+ * 这两个值就是本脚本作品列表（`pysign` 里 `Device(...)`）在用的同一台设备，所以自洽。
+ * 允许 Storage 覆盖（换 cookie 时可自行配对）。
+ */
+const KEY_APP_IID = "douyin_app_iid"
+const KEY_APP_DEVICE_ID = "douyin_app_device_id"
+const DEFAULT_APP_IID = "7683339722235938341"
+const DEFAULT_APP_DEVICE_ID = "1923489864614387"
+
 function replyQueryBase(): string {
-  const d = deviceIds()
+  const iid = ((Storage.get<string>(KEY_APP_IID) || "").trim()) || DEFAULT_APP_IID
+  const deviceId = ((Storage.get<string>(KEY_APP_DEVICE_ID) || "").trim()) || DEFAULT_APP_DEVICE_ID
   return "device_platform=iphone&aid=1128&app_name=aweme&version_code=40.4.0&version_name=40.4.0" +
     "&device_type=iPhone17%2C3&os_version=27.0.1&channel=App%20Store" +
-    "&iid=" + encodeURIComponent(d.iid) + "&device_id=" + encodeURIComponent(d.deviceId)
+    "&iid=" + encodeURIComponent(iid) + "&device_id=" + encodeURIComponent(deviceId)
 }
 
 async function fetchReplies(awemeId: string, commentId: string, cursor = 0): Promise<{ comments: CommentInfo[]; hasMore: boolean; cursor: number } | null> {
@@ -5560,6 +5576,13 @@ export function SettingsView({ tab, onCookieChanged }: { tab?: number; onCookieC
 
 // ─── 版本更新说明（新版本首次打开时以底部 Sheet 展示） ───
 const UPDATE_NOTES: { version: string; date: string; items: string[] }[] = [
+  {
+    version: "3.13.11",
+    date: "2026-11-29",
+    items: [
+      "修复：楼中楼一直显示「暂无回复」——App 接口会校验设备号，随机 iid 被判断 -99999，已改用与 Cookie 配套的固定设备号",
+    ],
+  },
   {
     version: "3.13.10",
     date: "2026-11-29",

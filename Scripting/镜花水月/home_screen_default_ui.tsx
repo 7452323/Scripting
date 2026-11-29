@@ -1,7 +1,7 @@
 /**
  * 镜花水月 —— App 首页 Home Tab 入口。
  *
- * 首页直接就是「作品页」（不套菜单）；历史 / 设置 在作品页顶栏上
+ * 首页直接就是「作品页」（不套菜单）；收藏 / 设置 在作品页顶栏上
  * （通过 `homeTab` prop 告诉 HomeView，只在首页 Tab 里显示那两个入口）。
  *
  * ⚠️ 这是「常驻组件入口」，不是脚本运行入口，所以：
@@ -19,6 +19,6 @@
 import { HomeView } from "./shared"
 
 export default function HomeScreenView() {
-  // homeTab：让作品页顶栏改成「历史 / 设置」入口（独立运行的 App 版本不传，那里是 Tab）
-  return <HomeView isActive={true} homeTab={true} />
+  // homeTab：让作品页顶栏改成「收藏 / 设置」入口（独立运行的 App 版本不传，那里是 Tab）
+  return <HomeView homeTab={true} />
 }

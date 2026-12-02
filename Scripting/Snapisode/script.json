@@ -1,0 +1,45 @@
+{
+  "runInApp" : false,
+  "name" : "Snapisode",
+  "contributors" : [
+
+  ],
+  "version" : "1.75.0",
+  "color" : "rgba(0, 122, 255,1)",  "permissions" : null,
+  "localizedNames" : {
+    "fr" : "",
+    "it" : "",
+    "pt" : "",
+    "de" : "",
+    "zh" : "",
+    "en" : "",
+    "ja" : "",
+    "ru" : "",
+    "es" : ""
+  },
+  "localizedDescriptions" : {
+    "zh" : "多站源短剧 \/ 短片面板：红果、韩小圈、鬼片、黄豆、野果、黄果、Pornhub 一站切换。全功能播放器（倍速、音轨、字幕、弹幕、画中画、全屏、手势）；自动连播、过半预取、离线下载与边看边缓存；可按国家筛选，收藏 \/ 历史 \/ 下载分开管。",
+    "fr" : "",
+    "ja" : "",
+    "it" : "",
+    "de" : "",
+    "en" : "Snapisode: a multi-source short-drama & short-video player (Hongguo, Hanxiaoquan, Guipian, Huangdou, Yeguo, Huangguo, Pornhub) with a full-featured player (speed, audio tracks, subtitles, danmaku, PiP, fullscreen, gestures), continuous episodes, offline downloads and country filters.",
+    "pt" : "",
+    "ru" : "",
+    "es" : ""
+  },
+  "iconImage" : null,
+  "entry" : "index.tsx",
+  "intentInputTypes" : [
+
+  ],
+  "remoteResource" : null,
+  "description" : "Snapisode — a multi-source short-drama and short-video player: switch between several sources, full-featured playback (speed, tracks, subtitles, danmaku, PiP), continuous episodes, prefetch, offline downloads and per-country browsing.",
+  "remoteDefinitionId" : null,
+  "icon" : "play.tv.fill",
+  "author" : {
+    "name" : "7452323",
+    "email" : "7452323@gmail.com",
+    "homepage" : "https:\/\/github.com\/7452323"
+  }
+}
